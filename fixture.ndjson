@@ -1,0 +1,5 @@
+{"eventId":"fixture-1","payload":[10,2,-3,2],"appendId":"initial"}
+{"payload":[2,10,2,-3],"eventId":"fixture-1","appendId":"initial"}
+{"eventId":
+{"eventId":"fixture-1","payload":[-3,2,10,2],"extra":"ignored","appendId":"initial"}
+{"eventId":"fixture-2","payload":[2147483647,0,-2147483648],"appendId":"initial"}

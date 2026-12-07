@@ -1,0 +1,17 @@
+# Overlay for profiling runs (used by scripts/profile.sh): async-profiler mounted into the API
+# container, and a shared output directory. The API keeps the real 1 CPU limit (and its CPU pinning
+# from compose.pinned.yaml, when start.sh chose pinning) unless PROFILE_CPUS raises it for a diagnostic run.
+#   docker compose -p prof -f compose.yaml -f compose.profile.yaml --profile postgres up -d --wait
+services:
+  api:
+    cpus: ${PROFILE_CPUS:-1}
+    volumes:
+      - ./tools/async-profiler:/opt/async-profiler:ro
+      - ./profiles:/profiles
+    # perf_events for CPU sampling with kernel stacks; profile.sh falls back to ctimer without them.
+    cap_add: [PERFMON, SYS_PTRACE]
+    security_opt: ["seccomp=unconfined"]
+    environment:
+      # Same heap settings as the image; DebugNonSafepoints lets the profiler attribute samples to
+      # the exact inlined method instead of the nearest safepoint.
+      JAVA_OPTS: "-XX:MaxRAMPercentage=60 -XX:InitialRAMPercentage=60 -XX:+ExitOnOutOfMemoryError -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"

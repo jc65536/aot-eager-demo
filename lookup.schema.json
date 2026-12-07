@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Lookup result \u2014 API to dashboard",
+  "type": "object",
+  "required": [
+    "eventId",
+    "payload"
+  ],
+  "properties": {
+    "eventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000]*$"
+    },
+    "payload": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "integer",
+        "minimum": -2147483648,
+        "maximum": 2147483647
+      },
+      "description": "All accumulated samples from stored distinct appends, sorted and preserving duplicate readings. The aggregate can exceed 256 readings."
+    }
+  },
+  "additionalProperties": true,
+  "description": "Successful GET /events response: durably stored samples. Every accepted distinct append contributes its samples exactly once."
+}

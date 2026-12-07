@@ -1,0 +1,17 @@
+build/
+.gradle/
+# IDE (VS Code Java) compiler output
+bin/
+check-results/
+__pycache__/
+# AOT cache: tied to the exact image it was trained on, so it's regenerated rather than committed.
+api/src/main/resources/aot/*
+!api/src/main/resources/aot/.gitkeep
+# async-profiler (downloaded by profile.sh) and profiling output
+tools/
+profiles/
+# CPU layout chosen by scripts/start.sh for this machine
+.stack.env
+.env
+# scripts/check.sh output
+evaluations/

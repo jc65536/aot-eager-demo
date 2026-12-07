@@ -1,0 +1,19 @@
+# Overlay: CPU placement and priority. scripts/start.sh applies it (through COMPOSE_FILE in
+# .stack.env) when the Docker host has enough physical cores; scripts/cpu-layout.sh chooses the CPUs.
+#
+# Mechanism, per container:
+#   cpus: 1.0      (from compose.yaml / compose.db.yaml)  the CFS quota: at most 1 CPU-second per second
+#   cpuset: "N"    (here)  which logical CPU(s) the container may run on
+#   cpu_shares     (here)  the highest CPU weight (cgroup v2 cpu.weight 10000) when CPUs are contended
+#
+# Pinning doesn't change any limit; it only decides where each container's CPU time runs. On a
+# single CPU, the API's threads take turns, so it can never exceed its 1-CPU quota and is never
+# throttled (frozen for the rest of a 100 ms period). See report/README.md, "CPU pinning".
+services:
+  postgres:
+    cpuset: "${POSTGRES_CPUSET:?set by scripts/start.sh; see scripts/cpu-layout.sh}"
+    cpu_shares: 262144
+
+  api:
+    cpuset: "${API_CPUSET:?set by scripts/start.sh; see scripts/cpu-layout.sh}"
+    cpu_shares: 262144

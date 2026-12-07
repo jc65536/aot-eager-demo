@@ -1,0 +1,12 @@
+// Both plugins are also published to Maven Central; try it first, so builds work on networks that
+// can reach Maven Central but not the Gradle Plugin Portal.
+pluginManagement {
+    repositories {
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+rootProject.name = 'events'
+
+include 'api'

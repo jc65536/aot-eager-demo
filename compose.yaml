@@ -1,0 +1,41 @@
+# Starts PostgreSQL (from compose.db.yaml) and the Java API. Normally started through scripts/start.sh,
+# which also trains the AOT cache and, when the host has enough physical cores, adds
+# compose.pinned.yaml (CPU placement). Plain `docker compose --profile postgres up -d --build --wait`
+# runs it unpinned.
+# Fixed project name so worktrees and compose.db.yaml share one database container.
+name: aot-eager-demo
+
+include:
+  - compose.db.yaml
+
+# CPU placement and priority are not set here: see compose.pinned.yaml and scripts/cpu-layout.sh.
+services:
+  # The single Java API, limited to 1 CPU / 1 GiB.
+  api:
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    build:
+      context: .
+      target: api
+      # The AOT cache from scripts/train.sh; a separate context so a new cache doesn't rebuild the jar.
+      additional_contexts:
+        aot: ./api/src/main/resources/aot
+    image: events-api:${IMAGE_TAG:-local}
+    profiles: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/events
+      DB_USER: events
+      DB_PASSWORD: events
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/actuator/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      # Startup warm-up (up to 90 s) runs before the service reports healthy.
+      start_period: 120s

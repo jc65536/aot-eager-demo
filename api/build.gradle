@@ -1,0 +1,20 @@
+// The single Java API: POST /events (durable acceptance) and GET /events (lookup).
+apply plugin: 'org.springframework.boot'
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'com.github.ben-manes.caffeine:caffeine'
+    runtimeOnly 'org.postgresql:postgresql'
+}
+
+// Only the executable jar is needed in the image.
+tasks.named('jar') {
+    enabled = false
+}
+
+// The AOT cache lives beside the resources but must not be packaged into the jar it was trained on.
+tasks.named('processResources') {
+    exclude 'aot/**'
+}

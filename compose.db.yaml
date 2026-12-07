@@ -1,0 +1,27 @@
+# PostgreSQL with the demo's resource limits (1 CPU / 2 GiB). compose.yaml includes this file.
+x-db-limits: &db-limits
+  cpus: 1.0
+  mem_limit: 2g
+  memswap_limit: 2g
+
+services:
+  postgres:
+    <<: *db-limits
+    image: postgres:17
+    profiles: [postgres]
+    environment:
+      POSTGRES_DB: events
+      POSTGRES_USER: events
+      POSTGRES_PASSWORD: events
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB -Atqc 'SELECT 1'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  postgres-data:

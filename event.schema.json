@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Input append \u2014 sensor to API",
+  "type": "object",
+  "required": [
+    "eventId",
+    "appendId",
+    "payload"
+  ],
+  "properties": {
+    "eventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000]*$"
+    },
+    "payload": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "integer",
+        "minimum": -2147483648,
+        "maximum": 2147483647
+      },
+      "description": "Incoming sensor readings. Their order is unrestricted; duplicate readings must be preserved in the result."
+    },
+    "appendId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+      "description": "Identity of this append within its event. Reuse it only when retrying the same readings."
+    }
+  },
+  "additionalProperties": true,
+  "description": "One append sent to POST /events. A different appendId adds samples to the same eventId; retries of that pair must not add samples again."
+}

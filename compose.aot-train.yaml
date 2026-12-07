@@ -1,0 +1,10 @@
+# Overlay for an AOT training run (used by scripts/train.sh, on top of the files in COMPOSE_FILE):
+#   docker compose -f compose.yaml -f compose.aot-train.yaml --profile postgres up -d --wait api
+services:
+  api:
+    environment:
+      AOT_MODE: record
+    volumes:
+      - ./api/src/main/resources/aot:/aot
+    # The JVM writes the training configuration on exit; give it time.
+    stop_grace_period: 2m

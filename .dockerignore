@@ -1,0 +1,10 @@
+# Only the build inputs (Gradle sources and the entrypoint) go into the image build context.
+*
+!settings.gradle
+!build.gradle
+!api/build.gradle
+!api/src
+# The AOT cache comes in through its own build context; in this one it would rebuild the jar
+# (and so invalidate the cache it was trained for).
+api/src/main/resources/aot
+!entrypoint.sh
