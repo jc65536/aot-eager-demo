@@ -1,6 +1,7 @@
 #!/bin/sh
 # Starts the API. APP_JAR, set by the image, is the extracted jar. AOT_MODE selects how the JVM uses the AOT cache:
 #   auto   (default) use /app/aot/app.aot if the image contains one
+#   off    ignore the AOT cache, even if the image contains one (no rebuild or retrain needed to toggle)
 #   record training run: record loaded classes and method profiles to /aot/app.aotconf on exit
 #   create build /aot/app.aot from /aot/app.aotconf, then exit
 #
@@ -10,7 +11,9 @@
 set -e
 APP="${APP_JAR:?APP_JAR must name the API jar}"
 
+# A cache also belongs to one exact JVM build, which the floating base-image tag can change.
 jar_stamp() {
+  grep JAVA_RUNTIME_VERSION "$JAVA_HOME/release"
   stat -c '%n %s %Y' application/*.jar application/lib/*.jar
 }
 
@@ -32,9 +35,13 @@ case "${AOT_MODE:-auto}" in
         exec java $JAVA_OPTS -XX:AOTCache=/app/aot/app.aot \
           -XX:+UnlockExperimentalVMOptions -XX:+AOTCompileEagerly -jar "$APP"
       fi
-      echo "WARNING: the AOT cache was trained on a different build of the jars; starting" \
+      echo "WARNING: the AOT cache was trained on a different build of the jars or JVM; starting" \
         "without it (no JIT warmup). Run scripts/start.sh (or scripts/train.sh) to retrain." >&2
     fi
+    exec java $JAVA_OPTS -jar "$APP"
+    ;;
+  off)
+    echo "AOT cache disabled (AOT_MODE=off)" >&2
     exec java $JAVA_OPTS -jar "$APP"
     ;;
   *)

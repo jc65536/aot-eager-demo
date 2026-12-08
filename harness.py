@@ -22,6 +22,21 @@ from uuid import uuid4
 
 DEFAULT_ACK_TIMEOUT = 0.035
 LOAD_SUCCESS_PER_MILLE = 950
+
+# The load test's profile: (requests per second, seconds) for each phase, sent in order. Edit this to
+# change the load; see README "Load test profile". Phases at the highest rate are bursts, during which
+# the checker also verifies that lookups keep working. The default fires the first burst at once, with
+# no lead-in: given time to warm up gently, the JIT hides whether the AOT cache or the warm-up is
+# missing. The bursts are short so the cold start isn't diluted by seconds of warm traffic; the second
+# one shows whether the API fully recovers from the first.
+LOAD_PROFILE = (
+    (4000, 4),  # burst 1
+    (100, 5),   # cooldown
+    (4000, 4),  # burst 2
+    (100, 5),   # reduce
+    (1, 3),     # finish
+)
+
 FUNCTIONAL_HTTP_TIMEOUT = 5
 DEFAULT_LOOKUP_DELAY = 1.0
 DEFAULT_FIXTURE_STATUSES = (202, 202, 400, 202, 202)
@@ -627,13 +642,15 @@ def validation_report(url, recovery_wait=TEST_RECOVERY_WAIT):
     long_id = prefix + "😀" * (256 - len(prefix))
     # A one-code-point ID cannot carry a run prefix. Use a large private-use range
     # and check that it is unused, so repeated checks retain the lower-bound case.
+    outcomes = Counter()
     for _ in range(20):
         short_id = chr(random.SystemRandom().randrange(0xF0000, 0xFFFFE))
         unused = contract_request(url, "GET", query=urlencode({"eventId": short_id}))
         if unused["status"] == 404:
             break
+        outcomes[unused["status"] or unused.get("error", "no response")] += 1
     else:
-        raise ValueError("Could not find an unused one-code-point ID after 20 lookups")
+        raise ValueError(f"Could not find an unused one-code-point ID after 20 lookups: {dict(outcomes)}")
     cases = [("integer-valued decimals and integer bounds", base, 202),
              ("reordered retry ignores additional properties", {**base, "payload": list(reversed(base["payload"])), "extra": {"ignored": True}}, 202),
              ("one-code-point ID and one reading", {"eventId": short_id, "payload": [0]}, 202),
@@ -736,7 +753,7 @@ def concurrent_append_report(url, recovery_wait=TEST_RECOVERY_WAIT):
 
 
 def send_with_readback(input_path, url, phases, submissions, summary, expected):
-    """Poll an already-ready event during ingestion, including the burst."""
+    """Poll an already-ready event during ingestion, including the bursts (the highest-rate phases)."""
     stop = threading.Event()
     samples = []
     origin = time.monotonic()
@@ -764,9 +781,13 @@ def send_with_readback(input_path, url, phases, submissions, summary, expected):
     for sample in samples:
         sample["startedSeconds"] = round(sample.pop("startedMonotonic") - origin, 3)
         sample["finishedSeconds"] = round(sample.pop("finishedMonotonic") - origin, 3)
-    burst_start = sum(spec[1] for spec in phases[:2])
-    burst_end = burst_start + phases[2][1]
-    burst_samples = [s for s in samples if burst_start <= s["startedSeconds"] < burst_end]
+    peak = max(spec[0] for spec in phases)
+    bursts, start = [], 0
+    for spec in phases:
+        if spec[0] == peak:
+            bursts.append((start, start + spec[1]))
+        start += spec[1]
+    burst_samples = [s for s in samples if any(lo <= s["startedSeconds"] < hi for lo, hi in bursts)]
     lookup_passed = bool(burst_samples) and all(
         sample["outcomes"] == {"matched": len(expected)} for sample in samples)
     summary["lookupDuringLoad"] = {"passed": lookup_passed, "samples": samples,
@@ -829,9 +850,8 @@ def test_suite(url, fixture=None, id_prefix="", seed=None):
 
     with TemporaryDirectory() as directory:
         input_path = Path(directory) / "events.ndjson"
-        for name, steady, burst, readings in (("mixedHealthy", 100, 2000, 0),):
+        for name, phases, readings in (("mixedHealthy", LOAD_PROFILE, 0),):
             profile_seed = rng.randrange(2**32)
-            phases = ((1, 3), (steady, 5), (burst, 10), (steady, 5), (1, 3))
             count = sum(rate * seconds for rate, seconds, *_ in phases)
             with input_path.open("w", encoding="utf-8") as output:
                 generate(count, profile_seed, readings, output=output, id_prefix=id_prefix, hot_events=4)

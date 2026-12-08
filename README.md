@@ -1,10 +1,10 @@
 # Eager compilation on a constrained service
 
-This is a demo of eager JIT compilation on a Java service with a hard CPU budget. It's a single Spring Boot API limited to **1 CPU and 1 GiB**, backed by one PostgreSQL instance limited to **1 CPU and 2 GiB**. It has to take a burst of **2,000 requests/second** and acknowledge **more than 95% of them within 35 ms**.
+This is a demo of eager JIT compilation on a Java service with a hard CPU budget. It's a single Spring Boot API limited to **1 CPU and 1 GiB**, backed by one PostgreSQL instance limited to **1 CPU and 2 GiB**. It has to take two 4-second bursts of **4,000 requests/second**, the first with no ramp-up, and acknowledge **more than 95% of all requests within 35 ms**.
 
 On one CPU, the JIT compiler competes with request handling for the same quota. If a cold JVM takes the burst, it spends the burst compiling, falls behind, and fails the latency target. In measured runs, only 0.2% of the first burst's requests were acknowledged in time. The demo shows how to move that work out of the burst:
 
-- **A trained AOT cache** (Java 25, JEP 483/514/515). A training run records loaded classes and method profiles, and the image starts with `-XX:AOTCache=… -XX:+AOTCompileEagerly`.
+- **A trained AOT cache** (Java 27; JEP 483/514/515). A training run records loaded classes and method profiles, and the image starts with `-XX:AOTCache=… -XX:+AOTCompileEagerly`.
 - **A startup warm-up.** The API sends itself realistic traffic until the JIT goes quiet, and only then reports healthy.
 - **CPU placement.** Pinning the API to one physical core means its threads can never overrun the 1-CPU quota.
 
@@ -37,7 +37,7 @@ Contract details:
 - Docker with the Compose plugin (`docker compose`, supporting `up --wait`)
 - Python 3.10+ and Make, for the checker (standard library only; no `pip install`)
 
-You don't need a host JDK or Gradle. The image build compiles the API with `gradle:9.8.1-jdk25` and runs it on `eclipse-temurin:25-jre`. To build or test on the host instead, run `gradle test bootJar` from the root (Gradle 9, any JDK 25+).
+You don't need a host JDK or Gradle. The image build compiles the API with `gradle:9.8.1-jdk27` and runs it on `eclipse-temurin:27-jre`. To build or test on the host instead, run `gradle test bootJar` from the root (Gradle 9, any JDK 27+).
 
 ## Layout
 
@@ -47,13 +47,13 @@ You don't need a host JDK or Gradle. The image build compiles the API with `grad
 | `compose.db.yaml` | PostgreSQL 17 with its 1 CPU / 2 GiB limits. |
 | `compose.yaml` | Includes `compose.db.yaml` and adds the `api` service with its 1 CPU / 1 GiB limits. No CPU placement. |
 | `compose.pinned.yaml` | Overlay with CPU placement and priority (`cpuset`, `cpu_shares`); applied by `scripts/start.sh` when the host has enough cores (see [CPU placement](#cpu-placement-and-priority)). |
-| `compose.aot-train.yaml` | Overlay for the training run: record mode, plus a bind mount of `api/src/main/resources/aot` at `/aot`. |
+| `compose.aot-train.yaml` | Overlay for the training run: record mode, 2 GiB of container memory (the heap stays at the API's 616 MiB) so the JVM has native memory left to write its training data on exit, and a bind mount of `api/src/main/resources/aot` at `/aot`. |
 | `compose.profile.yaml` | Overlay for profiling runs (`scripts/profile.sh`). |
 | `Dockerfile` | Gradle build, then a runtime image that runs the extracted jar layout and adds the AOT cache, if present, as its last layer. |
-| `entrypoint.sh` | Starts the JVM. Uses the AOT cache when the image contains one that matches its jars (`AOT_MODE=auto`); also handles the training modes. |
+| `entrypoint.sh` | Starts the JVM. Uses the AOT cache when the image contains one that matches its jars and JVM (`AOT_MODE=auto`), or ignores it (`AOT_MODE=off`); also handles the training modes. |
 | `check.py`, `harness.py`, `Makefile` | The checker: `make doctor` and `make check`. |
 | `fixture.ndjson` | Example requests used by the checker, including a retry. Line 3 is deliberately malformed. |
-| `scripts/` | Orchestration (`start.sh`, `check.sh`, `status.sh`, `stop.sh`, `reset.sh`, `cpu-layout.sh`), AOT training (`train.sh`, `aot_training_load.py`) and profiling (`profile.sh`, `profile_load.py`, `profile_summary.py`, `profile_throttling.py`). |
+| `scripts/` | Orchestration (`start.sh`, `check.sh`, `status.sh`, `stop.sh`, `reset.sh`, `cpu-layout.sh`, `aot.sh`), AOT training (`train.sh`, `aot_training_load.py`) and profiling (`profile.sh`, `profile_load.py`, `profile_summary.py`, `profile_throttling.py`). |
 | `report/` | Design and performance report, test procedure, flamegraphs. |
 
 ## Build and start
@@ -79,7 +79,7 @@ Plain `docker compose` commands need `--profile postgres`, because the database 
 
 ## AOT cache
 
-The JVM's AOT cache (Java 25, JEP 483/514/515) stores the API's loaded and linked classes, plus method profiles from a training run, in `api/src/main/resources/aot/app.aot`. With `-XX:+AOTCompileEagerly`, the JIT compiles the profiled hot methods at startup instead of waiting for them to get hot under load.
+The JVM's AOT cache (Java 27; JEP 483/514/515) stores the API's loaded and linked classes, plus method profiles from a training run, in `api/src/main/resources/aot/app.aot`. With `-XX:+AOTCompileEagerly`, the JIT compiles the profiled hot methods at startup instead of waiting for them to get hot under load.
 
 A cache belongs to exactly one build. The JVM records each classpath jar's size and modification time in the cache and won't use it with jars that differ. Every build writes new jar files, so **every build needs a new training run**. `scripts/start.sh` (or `scripts/train.sh` alone) does that.
 
@@ -99,7 +99,7 @@ A cache belongs to exactly one build. The JVM records each classpath jar's size 
      - **Bounds:** at most about 300 patient requests can be in flight at once, and the impatient connections stop after abandoning 2,000 requests. In the measured run the API held at most 509 connections and 1,200 abandoned requests, at about 530 MiB of its 1 GiB.
      - **Health check:** the script fails if the API isn't healthy afterwards.
    - **Minimums:** the script stops without creating a cache unless at least 10,000 POSTs got `202` and at least 10,000 GETs got `200`.
-4. Stops the API. On exit, the JVM writes its training data to `/aot/app.aotconf`. The script then deletes the training appends (event IDs starting with `aot-training-`) from the database.
+4. Stops the API. On exit, the JVM writes its training data to `/aot/app.aotconf`. The training container gets 2 GiB instead of 1 GiB, with the heap pinned to the API's 616 MiB. At 1 GiB, the JDK 27 JVM ran out of container memory while writing this file and was killed. The script then deletes the training appends (event IDs starting with `aot-training-`) from the database.
 5. Runs a one-off container (`AOT_MODE=create`) that builds `app.aot` from the training data. It also writes `app.aot.stamp`, recording the size and modification time of every classpath jar, then deletes `app.aotconf`.
 6. Rebuilds the image with the cache and starts the stack. This build reuses the trained image's jar layers from Docker's build cache, so the jars match. The script fails unless the API started with its cache.
 
@@ -113,10 +113,12 @@ The `Dockerfile` copies the cache in through a separate build context (`addition
 -XX:AOTCache=/app/aot/app.aot -XX:+UnlockExperimentalVMOptions -XX:+AOTCompileEagerly
 ```
 
+The stamp also records the JVM's exact runtime version (`JAVA_RUNTIME_VERSION` from `$JAVA_HOME/release`), because the JVM silently rejects a cache created by a different JVM build, and the floating `eclipse-temurin:27-jre` tag can move.
+
 If they don't match, the cache is from another build, and the API starts without it after printing:
 
 ```
-WARNING: the AOT cache was trained on a different build of the jars; starting without it (no JIT warmup). Run scripts/start.sh (or scripts/train.sh) to retrain.
+WARNING: the AOT cache was trained on a different build of the jars or JVM; starting without it (no JIT warmup). Run scripts/start.sh (or scripts/train.sh) to retrain.
 ```
 
 The API still works without the cache, but it loses the warmup. This happens if you build with plain `docker compose … up --build` after changing any Java source, with `--no-cache`, or after Docker's build cache is pruned. Check before a measured run:
@@ -132,6 +134,18 @@ docker compose --profile postgres run --rm -e 'JAVA_OPTS=-XX:AOTMode=on -Xlog:ao
 # "Opened AOT cache /app/aot/app.aot" and a normal Spring startup mean it loaded; Ctrl-C to stop.
 ```
 
+### Turning the cache on and off
+
+You can turn the cache off and on again without rebuilding the image or retraining. The cache stays in the image; `AOT_MODE=off` only tells `entrypoint.sh` to start the JVM without it.
+
+```sh
+scripts/aot.sh off   # recreate the API ignoring the cache; logs "AOT cache disabled (AOT_MODE=off)"
+scripts/aot.sh on    # recreate the API using the cache again; fails if the image has no matching cache
+scripts/aot.sh       # show the current setting
+```
+
+The choice is recorded in `.stack.env`, so `scripts/check.sh`, `scripts/status.sh` and the other scripts keep it. `scripts/start.sh` rewrites `.stack.env`, which turns the cache back on, and `scripts/train.sh` always starts with the cache on to verify it. With plain Compose, set it per command: `AOT_MODE=off docker compose --profile postgres up -d --no-build --wait api`. The warm-up is separate and stays on either way.
+
 The cache isn't committed (`.gitignore`), because it's tied to the image it was trained on and is about 70 MB.
 
 ## Startup warm-up
@@ -141,6 +155,7 @@ The AOT cache supplies classes and method profiles, but no compiled code: the JI
 - **Traffic:** once Tomcat is listening, the API sends itself HTTP traffic over loopback that resembles the load test. That means payloads of 4–256 readings, four hot events plus distinct ones, reordered retries, lookups, and a few `400` and `404` cases. It runs in 1 s rounds until the JIT is quiet (two rounds in a row with under 5% of the round spent compiling) or for at most 90 s.
 - **Isolation:** warm-up requests carry a random per-boot token header, honored only from loopback and only while warming. Their appends and lookups use the unlogged `appends_warmup` table. The table is truncated before and after warm-up, and the lookup cache is cleared afterwards. Whether a request counts as warm-up traffic is fixed when it's admitted. A warm-up append still queued when warm-up ends therefore can't land in the real table.
 - **Real traffic during warm-up** gets `503` with `Retry-After: 1`, and the health check reports `OUT_OF_SERVICE`.
+- **Garbage collection:** after cleaning up, the API calls `System.gc()` once, before it reports healthy. Warm-up leaves tens of thousands of requests' worth of garbage in the heap. Without this collection, the first burst could start on a nearly full heap and take a long stop-the-world collection. It takes about 50 ms, and the log reports it as `post-warm-up GC took … ms`.
 
 The health check allows a 120 s start period for this. The API logs the outcome, for example:
 
@@ -217,6 +232,8 @@ The API reads these from the `environment` block in `compose.yaml`:
 | --- | --- |
 | `DB_URL` | `jdbc:postgresql://postgres:5432/events` |
 | `DB_USER` / `DB_PASSWORD` | `events` / `events` |
+| `AOT_MODE` | `auto` (use the AOT cache) or `off`; see [Turning the cache on and off](#turning-the-cache-on-and-off) |
+| `EXTRA_CPU_LOAD` | `0`; microseconds of synthetic CPU work per request, see [Extra CPU load per request](#extra-cpu-load-per-request) |
 
 The API is published at `127.0.0.1:8080`.
 
@@ -253,23 +270,94 @@ make doctor && make check            # the checker alone
 
 ### Load test
 
-The checker sends **21,006 submissions**, including retries, with 4, 16, 64, 128 or 256 readings per append. About half the submissions target **four frequently updated event IDs**; the rest target distinct event IDs. Individual requests stay small while accumulated results grow.
+The checker sends **33,003 submissions**, including retries, with 4, 16, 64, 128 or 256 readings per append. About half the submissions target **four frequently updated event IDs**; the rest target distinct event IDs. Individual requests stay small while accumulated results grow.
+
+The default profile starts with a burst, with no lead-in, and repeats it after a cooldown (see [Load test profile](#load-test-profile) to change it):
 
 | Phase | Duration | Requests/second |
 | --- | --- | ---: |
-| Start | 3 seconds | 1 |
-| Increase | 5 seconds | 100 |
-| Burst | 10 seconds | 2,000 |
+| Burst 1 | 4 seconds | 4,000 |
+| Cooldown | 5 seconds | 100 |
+| Burst 2 | 4 seconds | 4,000 |
 | Reduce | 5 seconds | 100 |
 | Finish | 3 seconds | 1 |
 
-**More than 95% of scheduled submissions must receive `202` within 35 ms** (exactly 95% does not meet the target). Elapsed time is measured from when the checker starts sending a request. Late responses, non-`202` responses, connection failures and requests the sender skips all count against the **strictly less than 5% error allowance**. For 21,006 submissions, the budget allows 1,050 bad requests. The report shows the achieved percentage, bad-request count and remaining budget, plus latency percentiles (p50, p95, p99, p99.9, max) for request elapsed time and sender start delay.
+**More than 95% of scheduled submissions must receive `202` within 35 ms** (exactly 95% does not meet the target). Elapsed time is measured from when the checker starts sending a request. Late responses, non-`202` responses, connection failures and requests the sender skips all count against the **strictly less than 5% error allowance**. For 33,003 submissions, the budget allows 1,650 bad requests. The report shows the achieved percentage, bad-request count and remaining budget, plus latency percentiles (p50, p95, p99, p99.9, max) for request elapsed time and sender start delay.
 
-During the load test, the checker also repeatedly looks up an event completed beforehand. Those lookups must return `200` with the unchanged result, including during the burst.
+During the load test, the checker also repeatedly looks up an event completed beforehand. Those lookups must return `200` with the unchanged result, including during the bursts.
 
 Afterwards, the checker retries submissions whose acceptance is uncertain, using the same append IDs and samples, within a shared window of up to 120 seconds. These retries don't change the SLA score. It then verifies every event's accumulated lookup result, with a shared retry window of up to 120 seconds.
 
 Load values are generated with fresh random seeds. Run `python3 check.py --seed NUMBER` to reproduce the values and request rates from a report; event IDs remain fresh.
+
+### Load test profile
+
+The load profile is the `LOAD_PROFILE` list near the top of [harness.py](harness.py): one `(requests per second, seconds)` pair per phase, sent in order. The submission count and the error budget follow from it.
+
+```python
+LOAD_PROFILE = (
+    (4000, 4),  # burst 1
+    (100, 5),   # cooldown
+    (4000, 4),  # burst 2
+    (100, 5),   # reduce
+    (1, 3),     # finish
+)
+```
+
+Phases at the highest rate are bursts. The checker also requires lookups of an existing event to keep working during them, so keep at least one burst 1 second or longer. Some examples:
+
+```python
+# The original profile: a gentle 8 s lead-in, then a 2,000 req/s burst.
+LOAD_PROFILE = ((1, 3), (100, 5), (2000, 10), (100, 5), (1, 3))
+
+# A smaller machine: the same shape at 2,500 req/s.
+LOAD_PROFILE = ((2500, 4), (100, 5), (2500, 4), (100, 5), (1, 3))
+
+# One burst only.
+LOAD_PROFILE = ((4000, 4), (100, 5), (1, 3))
+```
+
+**These rates were tuned on one machine:** a MacBook Pro (Mac16,6) with an Apple M4 Max (16 cores: 12 performance, 4 efficiency) and 64 GB, running Docker Desktop with 16 CPUs and 8 GB for its VM. The API runs JDK 27 (Temurin 27.0.1.1) with Serial GC, under its usual 1 CPU / 1 GiB limit. The CPU limit caps how much CPU the API gets, not how fast that CPU is, so the same profile is much harder on a slower or busier machine.
+
+The default was chosen so that turning off either optimization visibly costs on-time acks. With a lead-in or a lower burst, each optimization hides the absence of the other: the JIT has time to compile the hot paths before the burst, and every configuration passes. On the machine above, with the default profile, three runs per configuration, interleaved, each starting from a cold JVM on an empty database:
+
+| Configuration | On time (3 runs) | Bad requests (of 33,003; 1,650 allowed) | First burst: on time in its first 0.5 s / 1 s / 4 s |
+| --- | --- | --- | --- |
+| AOT cache and warm-up on | 100%, 100%, 100% | 0, 0, 0 | 100% / 100% / 100% in every run |
+| AOT cache off (`scripts/aot.sh off`) | 96.15%, 97.92%, 93.17% (fail) | 1,269, 685, 2,254 | 37% / 68% / 92%; 66% / 83% / 96%; 1% / 44% / 86% |
+| Warm-up off (`API_WARMUP_ENABLED: "false"` added to the API's `environment` in `compose.yaml`) | 97.93%, aborted, 88.86% (fail) | 683, n/a, 3,677 | 66% / 83% / 96%; n/a; 36% / 65% / 91% |
+
+The aborted warm-up-off run fell behind so far that, after the load, the API closed every connection to the checker's validation requests. When that step fails, the checker reports only the error and drops the load results.
+
+Nearly all misses fall in the first burst, while the JIT is still compiling. With the full setup, or with only the cache off, the second burst was 100% on time in every run: by then the JIT has compiled the hot paths. So the second burst mostly checks that the API recovers, not how fast it starts. The exception was the failed warm-up-off run, which was still behind late in the second burst (86% on time over it). Without the AOT cache, the start varies a lot from run to run: from losing a third of the first second to losing almost all of it.
+
+Earlier single-burst runs against a database already holding 1.6 million appends did worse: 96.26% with the cache off and 93.47% with warm-up off. Those runs differed in both the database size and the profile, so it isn't known which mattered. Results vary from run to run, so compare configurations over several runs, each from a fresh start (`scripts/reset.sh --yes && scripts/start.sh` empties the database).
+
+**Why Serial GC:** with G1, the JVM's default since JDK 26, even the full setup failed this profile in all three runs (41–79% on time). Under G1's default 200 ms pause target, the young collections during the bursts took about 110 ms, over three times the 35 ms ack timeout. With `-XX:MaxGCPauseMillis=20`, pauses stayed at or under 32 ms, but on-time acks dropped to 39%. On one CPU, G1's concurrent GC work and costlier per-request bookkeeping compete with the requests themselves.
+
+To find the right rate for your machine:
+
+1. Start the stack with everything on (`scripts/start.sh`) and run `scripts/check.sh`.
+2. If the full setup fails, lower the burst rate. If it passes with a wide margin, raise it. Change it in steps of about 500 req/s.
+3. Settle on the highest rate at which the full setup passes reliably (run it two or three times, restarting the API in between so each run starts from a cold JVM: `docker compose --profile postgres restart api`).
+4. Check that turning an optimization off costs on-time acks at that rate: `scripts/aot.sh off`, run `scripts/check.sh`, then `scripts/aot.sh on`.
+5. If the sender's start delay in the report grows past a few milliseconds, the machine running the checker is the limit, not the API. Lower the rate, or run the checker on another machine.
+
+### Extra CPU load per request
+
+To see what happens when the API falls behind, without a slower machine, set `EXTRA_CPU_LOAD` to a number of microseconds. Every `/events` request, POST or GET, then spins on the CPU for that long before doing its real work. Warm-up requests do too. Unset or `0` (the default) turns it off.
+
+```sh
+EXTRA_CPU_LOAD=50 docker compose --profile postgres up -d --no-build --wait api   # 50 µs per request
+scripts/check.sh
+docker compose --profile postgres up -d --no-build --wait api                      # back to 0
+```
+
+Or add `EXTRA_CPU_LOAD=50` to `.stack.env`, which the scripts read (`scripts/start.sh` rewrites that file). The value is read at startup, so changing it only recreates the API container: no rebuild, no retrain. The API logs `Extra CPU load: 50 µs per /events request` when it's on, and `scripts/status.sh` shows that line.
+
+Each microsecond per request costs the burst rate times that much CPU: at 4,000 req/s, 50 µs is 0.2 CPU, a fifth of the API's quota. The spin is timed by the wall clock. Request threads are virtual threads, which aren't preempted, so on the pinned single-CPU API the spin really does use that much CPU; a thread frozen by CFS throttling mid-spin uses less.
+
+When the extra work takes away the API's headroom, falling behind doesn't just cost on-time acks. Requests whose client gave up at 35 ms stay in the API until they commit or reach the 1 s commit timeout, because Tomcat with virtual threads accepts every request. On the slower machine this project started on, that held up to 6,730 abandoned requests and ran the API out of heap (see the original report, "Ack timeout 4 s → 1 s"). Watch for that before raising the value far.
 
 ### Correctness checks
 

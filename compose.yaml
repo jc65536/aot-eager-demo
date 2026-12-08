@@ -30,6 +30,12 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/events
       DB_USER: events
       DB_PASSWORD: events
+      # auto: use the image's AOT cache if it matches the jars; off: ignore it. Toggle with
+      # scripts/aot.sh on|off (recreates the container only; no rebuild, no retrain).
+      AOT_MODE: ${AOT_MODE:-auto}
+      # Synthetic CPU work per /events request, in microseconds (0: off). For experiments; see README,
+      # "Extra CPU load per request". Changing it recreates the container only; no rebuild or retrain.
+      EXTRA_CPU_LOAD: ${EXTRA_CPU_LOAD:-0}
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     healthcheck:

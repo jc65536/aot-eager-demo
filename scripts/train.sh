@@ -44,7 +44,8 @@ log "Creating the AOT cache"
 log "Rebuilding and starting the stack with the AOT cache (waits for warm-up)"
 # Reuses the trained image's jar layers from the build cache; only the cache layer is new.
 # --remove-orphans removes containers of services no longer defined.
-stack up -d --build --wait --remove-orphans
+# AOT_MODE=auto so the check below verifies the new cache even if scripts/aot.sh turned it off.
+AOT_MODE=auto stack up -d --build --wait --remove-orphans
 # No grep -q: exiting at the first match would SIGPIPE `logs`, which fails the pipeline under pipefail.
 if ! stack logs api | grep 'Using AOT cache' > /dev/null; then
     die "The API started without its AOT cache (its jars don't match the trained build). Check: docker compose --profile postgres logs api"

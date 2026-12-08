@@ -17,7 +17,7 @@ done
 echo
 echo "AOT cache and warm-up (from the container logs):"
 stack logs api 2>/dev/null \
-    | grep -E 'Using AOT cache|WARNING: the AOT cache|Warm-up done' \
+    | grep -E 'Using AOT cache|WARNING: the AOT cache|AOT cache disabled|Extra CPU load|Warm-up done' \
     | sed -E 's/^([a-z0-9-]+) +\| ([0-9T:.Z-]+ +INFO .* : )?/  \1: /' \
     | cut -c1-170 || true
 echo

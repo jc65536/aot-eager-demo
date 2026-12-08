@@ -15,7 +15,8 @@ import org.springframework.stereotype.Component;
 
 /**
  * Startup warm-up for the API: once the server is listening, sends itself {@link WarmupTraffic} until the
- * JIT goes quiet ({@link JitWarmup}), then cleans up and opens the {@link WarmupGate}.
+ * JIT goes quiet ({@link JitWarmup}), then cleans up, collects the warm-up's garbage and opens the
+ * {@link WarmupGate}.
  */
 @Component
 class ApiWarmup {
@@ -67,13 +68,20 @@ class ApiWarmup {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        gate.open();
         service.clearCache();
         try {
             repository.clearWarmupTable();
         } catch (RuntimeException e) {
             log.warn("Couldn't clear the warm-up table; it is cleared again at the next startup", e);
         }
-        log.info("Warm-up done, serving traffic: {}", result == null ? "no warm-up" : result);
+        // The warm-up leaves tens of thousands of requests' garbage in the heap, including the lookup
+        // cache it just dropped. Collect it now, while real traffic still gets 503, so the first burst
+        // doesn't start with a nearly full heap and take a long stop-the-world collection.
+        long gcStart = System.nanoTime();
+        System.gc();
+        long gcMillis = (System.nanoTime() - gcStart) / 1_000_000;
+        gate.open();
+        log.info("Warm-up done, serving traffic: {}; post-warm-up GC took {} ms",
+                result == null ? "no warm-up" : result, gcMillis);
     }
 }

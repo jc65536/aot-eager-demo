@@ -4,6 +4,13 @@ services:
   api:
     environment:
       AOT_MODE: record
+      # The serving GC and heap, set explicitly: the JVM sizes the API's heap at 616 MiB (60% of its
+      # 1 GiB), and a percentage of the larger limit below would give a bigger heap.
+      JAVA_OPTS: "-XX:+UseSerialGC -Xms616m -Xmx616m -XX:+ExitOnOutOfMemoryError"
+    # More memory than the API's 1 GiB: on exit the recording JVM needs a few hundred MB of native
+    # memory on top of the heap to write app.aotconf, and at 1 GiB it gets OOM-killed mid-write.
+    mem_limit: 2g
+    memswap_limit: 2g
     volumes:
       - ./api/src/main/resources/aot:/aot
     # The JVM writes the training configuration on exit; give it time.

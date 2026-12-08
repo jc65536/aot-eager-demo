@@ -14,4 +14,4 @@ services:
     environment:
       # Same heap settings as the image; DebugNonSafepoints lets the profiler attribute samples to
       # the exact inlined method instead of the nearest safepoint.
-      JAVA_OPTS: "-XX:MaxRAMPercentage=60 -XX:InitialRAMPercentage=60 -XX:+ExitOnOutOfMemoryError -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"
+      JAVA_OPTS: "-XX:+UseSerialGC -XX:MaxRAMPercentage=60 -XX:InitialRAMPercentage=60 -XX:+ExitOnOutOfMemoryError -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"
