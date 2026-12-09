@@ -8,7 +8,7 @@
 #
 # Pinning doesn't change any limit; it only decides where each container's CPU time runs. On a
 # single CPU, the API's threads take turns, so it can never exceed its 1-CPU quota and is never
-# throttled (frozen for the rest of a 100 ms period). See report/README.md, "CPU pinning".
+# throttled (frozen for the rest of a 100 ms period). See README.md, "CPU placement and priority".
 services:
   postgres:
     cpuset: "${POSTGRES_CPUSET:?set by scripts/start.sh; see scripts/cpu-layout.sh}"

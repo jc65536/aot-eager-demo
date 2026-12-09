@@ -36,6 +36,13 @@ services:
       # Synthetic CPU work per /events request, in microseconds (0: off). For experiments; see README,
       # "Extra CPU load per request". Changing it recreates the container only; no rebuild or retrain.
       EXTRA_CPU_LOAD: ${EXTRA_CPU_LOAD:-0}
+      # false: skip the startup warm-up; the API serves as soon as it starts. For experiments.
+      API_WARMUP_ENABLED: ${API_WARMUP_ENABLED:-true}
+      # true: before the gate opens, initialize the classes the JVM loaded from the AOT cache (read from its
+      # own class-loading log), so the cache's eager compiles waiting on them can start. For experiments.
+      API_EAGER_CLASSES: ${API_EAGER_CLASSES:-false}
+      # Extra JVM options when serving, e.g. "-XX:+UnlockDiagnosticVMOptions -XX:+SkipTier2IfPossible".
+      JAVA_EXTRA_OPTS: ${JAVA_EXTRA_OPTS:-}
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     healthcheck:

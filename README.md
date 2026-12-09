@@ -2,13 +2,13 @@
 
 This is a demo of eager JIT compilation on a Java service with a hard CPU budget. It's a single Spring Boot API limited to **1 CPU and 1 GiB**, backed by one PostgreSQL instance limited to **1 CPU and 2 GiB**. It has to take two 4-second bursts of **4,000 requests/second**, the first with no ramp-up, and acknowledge **more than 95% of all requests within 35 ms**.
 
-On one CPU, the JIT compiler competes with request handling for the same quota. If a cold JVM takes the burst, it spends the burst compiling, falls behind, and fails the latency target. In measured runs, only 0.2% of the first burst's requests were acknowledged in time. The demo shows how to move that work out of the burst:
+On one CPU, the JIT compiler competes with request handling for the same quota. If a cold JVM takes the burst, it spends the burst compiling, falls behind, and fails the latency target. With neither optimization, almost no requests were acknowledged in time, and the API ran out of heap during the load in every measured run. The demo shows how to move that work out of the burst:
 
 - **A trained AOT cache** (Java 27; JEP 483/514/515). A training run records loaded classes and method profiles, and the image starts with `-XX:AOTCache=… -XX:+AOTCompileEagerly`.
 - **A startup warm-up.** The API sends itself realistic traffic until the JIT goes quiet, and only then reports healthy.
 - **CPU placement.** Pinning the API to one physical core means its threads can never overrun the 1-CPU quota.
 
-The design, the measurements and every iteration are in [report/README.md](report/README.md). The step-by-step test procedure is in [report/TESTING.md](report/TESTING.md).
+Why the AOT cache and the warm-up matter, measured per JIT tier and per thread, is in [report/README.md](report/README.md).
 
 **Short version:**
 
@@ -49,12 +49,13 @@ You don't need a host JDK or Gradle. The image build compiles the API with `grad
 | `compose.pinned.yaml` | Overlay with CPU placement and priority (`cpuset`, `cpu_shares`); applied by `scripts/start.sh` when the host has enough cores (see [CPU placement](#cpu-placement-and-priority)). |
 | `compose.aot-train.yaml` | Overlay for the training run: record mode, 2 GiB of container memory (the heap stays at the API's 616 MiB) so the JVM has native memory left to write its training data on exit, and a bind mount of `api/src/main/resources/aot` at `/aot`. |
 | `compose.profile.yaml` | Overlay for profiling runs (`scripts/profile.sh`). |
+| `compose.jfr.yaml`, `jfr/` | Overlay with a JFR sidecar that records the running API's JIT compilations, deoptimizations, GC and per-thread CPU without changing how it starts (used by `scripts/jit-study.sh`). |
 | `Dockerfile` | Gradle build, then a runtime image that runs the extracted jar layout and adds the AOT cache, if present, as its last layer. |
 | `entrypoint.sh` | Starts the JVM. Uses the AOT cache when the image contains one that matches its jars and JVM (`AOT_MODE=auto`), or ignores it (`AOT_MODE=off`); also handles the training modes. |
 | `check.py`, `harness.py`, `Makefile` | The checker: `make doctor` and `make check`. |
 | `fixture.ndjson` | Example requests used by the checker, including a retry. Line 3 is deliberately malformed. |
-| `scripts/` | Orchestration (`start.sh`, `check.sh`, `status.sh`, `stop.sh`, `reset.sh`, `cpu-layout.sh`, `aot.sh`), AOT training (`train.sh`, `aot_training_load.py`) and profiling (`profile.sh`, `profile_load.py`, `profile_summary.py`, `profile_throttling.py`). |
-| `report/` | Design and performance report, test procedure, flamegraphs. |
+| `scripts/` | Orchestration (`start.sh`, `check.sh`, `status.sh`, `stop.sh`, `reset.sh`, `cpu-layout.sh`, `aot.sh`), AOT training (`train.sh`, `aot_training_load.py`) profiling (`profile.sh`, `profile_load.py`, `profile_summary.py`, `profile_throttling.py`) and the JIT study (`jit-study.sh`, `jfr_summary.py`). |
+| `report/` | JIT study report: what each startup optimization changes in compilation and CPU, and its figures (`plots.py`). |
 
 ## Build and start
 
@@ -150,22 +151,23 @@ The cache isn't committed (`.gitignore`), because it's tied to the image it was 
 
 ## Startup warm-up
 
-The AOT cache supplies classes and method profiles, but no compiled code: the JIT still compiles each hot method once it runs. Without warm-up, that compilation lands on the first real traffic. On the 1-CPU API it took most of the CPU during the first load burst, and only 0.2% of acks were within 35 ms. So the API warms itself up at startup and reports healthy only afterwards:
+The AOT cache supplies classes and method profiles, but no compiled code: the JIT still compiles each hot method once it runs. Without warm-up, that compilation lands on the first real traffic. On the 1-CPU API, C2 then takes about 60% of the CPU for the first 3 s of the burst ([report/README.md](report/README.md)). The requests keep up on the machine below, with little margin, but a slower machine has less. So the API warms itself up at startup and reports healthy only afterwards:
 
 - **Traffic:** once Tomcat is listening, the API sends itself HTTP traffic over loopback that resembles the load test. That means payloads of 4–256 readings, four hot events plus distinct ones, reordered retries, lookups, and a few `400` and `404` cases. It runs in 1 s rounds until the JIT is quiet (two rounds in a row with under 5% of the round spent compiling) or for at most 90 s.
 - **Isolation:** warm-up requests carry a random per-boot token header, honored only from loopback and only while warming. Their appends and lookups use the unlogged `appends_warmup` table. The table is truncated before and after warm-up, and the lookup cache is cleared afterwards. Whether a request counts as warm-up traffic is fixed when it's admitted. A warm-up append still queued when warm-up ends therefore can't land in the real table.
 - **Real traffic during warm-up** gets `503` with `Retry-After: 1`, and the health check reports `OUT_OF_SERVICE`.
 - **Garbage collection:** after cleaning up, the API calls `System.gc()` once, before it reports healthy. Warm-up leaves tens of thousands of requests' worth of garbage in the heap. Without this collection, the first burst could start on a nearly full heap and take a long stop-the-world collection. It takes about 50 ms, and the log reports it as `post-warm-up GC took … ms`.
 
+- **Without warm-up traffic** (`API_WARMUP_ENABLED=false`), the gate still stays closed until the JIT has been quiet for two 1 s rounds; the API just waits instead of sending itself traffic. So the compiles queued at startup, such as the AOT cache's eager compiles, finish before real traffic arrives.
+- **Eager class initialization** (`API_EAGER_CLASSES=true`, for experiments): first, the API initializes every class the JVM loaded from the AOT cache, read from the JVM's own class-loading log for that run. The cache loads and links classes at startup but doesn't initialize them, and the JVM queues a trained method's eager compile only once all the classes it depended on in training are initialized. On this build, it initializes about 8,750 classes in about 0.5 s. With `-XX:+SkipTier2IfPossible` (through `JAVA_EXTRA_OPTS`), those eager compiles go straight to C2. [report/README.md](report/README.md) measures the effect.
+
 The health check allows a 120 s start period for this. The API logs the outcome, for example:
 
 ```
-Warm-up done, serving traffic: JIT still compiling at the time limit after 59 rounds, 19814 calls, 60815 ms; ...
+Warm-up done, serving traffic: JIT settled after 32 rounds, 38109 calls, 32283 ms; 29808 ms of compilation (1 ms in the last round); post-warm-up GC took 52 ms
 ```
 
-The API doesn't fully settle. It was still compiling (about 1 s of compile time per 1 s round) when it hit an earlier 60 s cap, after about 18,000–20,000 requests. Even so, its first 1,000 req/s burst after warm-up had 98.2% of acks within 35 ms, against 0.2% without warm-up.
-
-Warm-up settings are under `api.warmup.*`: `enabled`, `round`, `max`, `min-rounds`, `quiet-fraction` and `concurrency`.
+Warm-up settings are under `api.warmup.*`: `enabled`, `round`, `max`, `min-rounds`, `quiet-fraction`, `concurrency` and `eager-classes`.
 
 ## Profiling
 
@@ -203,7 +205,7 @@ Three separate controls apply to each container:
 | `cpuset: "N"` | `compose.pinned.yaml` | Placement: which logical CPU(s) the container may run on. |
 | `cpu_shares: 262144` | `compose.pinned.yaml` | Priority: the highest CPU weight (cgroup v2 `cpu.weight` 10000) when CPUs are contended. |
 
-Pinning doesn't change any limit; it only decides where each container's CPU time runs. It matters because of how the quota works: a container that uses up its 1 CPU-second within a 100 ms period is frozen for the rest of that period, and every request that arrives then misses 35 ms. Unpinned, the API's threads spread over all cores, run at a lower clock, and catch up in parallel when other load delays them, so they overrun the quota. Measured on the same build with other CPU-heavy containers on the host: **99.92% of acks within 35 ms pinned, 17.2% unpinned** (API throttled for 7.8 s during the burst unpinned, 0 ms pinned). Pinned to a single CPU, the API can never exceed its quota, so it is never throttled. [report/README.md](report/README.md#7-cpu-pinning) has the full analysis.
+Pinning doesn't change any limit; it only decides where each container's CPU time runs. It matters because of how the quota works: a container that uses up its 1 CPU-second within a 100 ms period is frozen for the rest of that period, and every request that arrives then misses 35 ms. Unpinned, the API's threads spread over all cores, run at a lower clock, and catch up in parallel when other load delays them, so they overrun the quota. Measured on the same build with other CPU-heavy containers on the host: **99.92% of acks within 35 ms pinned, 17.2% unpinned** (API throttled for 7.8 s during the burst unpinned, 0 ms pinned). Pinned to a single CPU, the API can never exceed its quota, so it is never throttled.
 
 `scripts/cpu-layout.sh` chooses the CPUs (run it on its own to preview):
 
@@ -234,6 +236,9 @@ The API reads these from the `environment` block in `compose.yaml`:
 | `DB_USER` / `DB_PASSWORD` | `events` / `events` |
 | `AOT_MODE` | `auto` (use the AOT cache) or `off`; see [Turning the cache on and off](#turning-the-cache-on-and-off) |
 | `EXTRA_CPU_LOAD` | `0`; microseconds of synthetic CPU work per request, see [Extra CPU load per request](#extra-cpu-load-per-request) |
+| `API_WARMUP_ENABLED` | `true`; `false` skips the warm-up traffic (the API still waits for the JIT to go quiet before serving) |
+| `API_EAGER_CLASSES` | `false`; `true` initializes the classes loaded from the AOT cache before serving, see [Startup warm-up](#startup-warm-up) |
+| `JAVA_EXTRA_OPTS` | empty; extra JVM options when serving, e.g. `-XX:+UnlockDiagnosticVMOptions -XX:+SkipTier2IfPossible` |
 
 The API is published at `127.0.0.1:8080`.
 
@@ -319,19 +324,18 @@ LOAD_PROFILE = ((4000, 4), (100, 5), (1, 3))
 
 **These rates were tuned on one machine:** a MacBook Pro (Mac16,6) with an Apple M4 Max (16 cores: 12 performance, 4 efficiency) and 64 GB, running Docker Desktop with 16 CPUs and 8 GB for its VM. The API runs JDK 27 (Temurin 27.0.1.1) with Serial GC, under its usual 1 CPU / 1 GiB limit. The CPU limit caps how much CPU the API gets, not how fast that CPU is, so the same profile is much harder on a slower or busier machine.
 
-The default was chosen so that turning off either optimization visibly costs on-time acks. With a lead-in or a lower burst, each optimization hides the absence of the other: the JIT has time to compile the hot paths before the burst, and every configuration passes. On the machine above, with the default profile, three runs per configuration, interleaved, each starting from a cold JVM on an empty database:
+The default was chosen so that the optimizations visibly matter. With a lead-in or a lower burst, the JIT has time to compile the hot paths before the burst, and every configuration passes. On the machine above, with the default profile, [report/README.md](report/README.md) measured three runs per configuration, each from a freshly started JVM:
 
-| Configuration | On time (3 runs) | Bad requests (of 33,003; 1,650 allowed) | First burst: on time in its first 0.5 s / 1 s / 4 s |
-| --- | --- | --- | --- |
-| AOT cache and warm-up on | 100%, 100%, 100% | 0, 0, 0 | 100% / 100% / 100% in every run |
-| AOT cache off (`scripts/aot.sh off`) | 96.15%, 97.92%, 93.17% (fail) | 1,269, 685, 2,254 | 37% / 68% / 92%; 66% / 83% / 96%; 1% / 44% / 86% |
-| Warm-up off (`API_WARMUP_ENABLED: "false"` added to the API's `environment` in `compose.yaml`) | 97.93%, aborted, 88.86% (fail) | 683, n/a, 3,677 | 66% / 83% / 96%; n/a; 36% / 65% / 91% |
+| Configuration | On time (3 runs) |
+| --- | --- |
+| AOT cache and warm-up (the normal setup) | 99.31%, 100%, 100% |
+| AOT cache only (`API_WARMUP_ENABLED=false`) | 98.52%, 100%, 98.69% |
+| Warm-up only (`scripts/aot.sh off`) | 1.17%, 94.68%, 94.09% (fail) |
+| Neither | 0.01%, 0%, 0%: out of heap every run |
 
-The aborted warm-up-off run fell behind so far that, after the load, the API closed every connection to the checker's validation requests. When that step fails, the checker reports only the error and drops the load results.
+Nearly all misses fall in the first second of the first burst, while the JIT is still compiling. By the second burst, the JIT has compiled the hot paths, so that burst mostly checks that the API recovers. Without the AOT cache, the start varies a lot from run to run: one warm-up-only run never recovered. The report also measures `SkipTier2IfPossible` with eager class initialization, and breaks each configuration down by JIT compilations per tier and CPU per thread.
 
-Nearly all misses fall in the first burst, while the JIT is still compiling. With the full setup, or with only the cache off, the second burst was 100% on time in every run: by then the JIT has compiled the hot paths. So the second burst mostly checks that the API recovers, not how fast it starts. The exception was the failed warm-up-off run, which was still behind late in the second burst (86% on time over it). Without the AOT cache, the start varies a lot from run to run: from losing a third of the first second to losing almost all of it.
-
-Earlier single-burst runs against a database already holding 1.6 million appends did worse: 96.26% with the cache off and 93.47% with warm-up off. Those runs differed in both the database size and the profile, so it isn't known which mattered. Results vary from run to run, so compare configurations over several runs, each from a fresh start (`scripts/reset.sh --yes && scripts/start.sh` empties the database).
+Results vary from run to run, so compare configurations over several runs, each from a fresh start. The database also grows with every run; `scripts/reset.sh --yes && scripts/start.sh` empties it.
 
 **Why Serial GC:** with G1, the JVM's default since JDK 26, even the full setup failed this profile in all three runs (41–79% on time). Under G1's default 200 ms pause target, the young collections during the bursts took about 110 ms, over three times the 35 ms ack timeout. With `-XX:MaxGCPauseMillis=20`, pauses stayed at or under 32 ms, but on-time acks dropped to 39%. On one CPU, G1's concurrent GC work and costlier per-request bookkeeping compete with the requests themselves.
 
@@ -357,7 +361,7 @@ Or add `EXTRA_CPU_LOAD=50` to `.stack.env`, which the scripts read (`scripts/sta
 
 Each microsecond per request costs the burst rate times that much CPU: at 4,000 req/s, 50 µs is 0.2 CPU, a fifth of the API's quota. The spin is timed by the wall clock. Request threads are virtual threads, which aren't preempted, so on the pinned single-CPU API the spin really does use that much CPU; a thread frozen by CFS throttling mid-spin uses less.
 
-When the extra work takes away the API's headroom, falling behind doesn't just cost on-time acks. Requests whose client gave up at 35 ms stay in the API until they commit or reach the 1 s commit timeout, because Tomcat with virtual threads accepts every request. On the slower machine this project started on, that held up to 6,730 abandoned requests and ran the API out of heap (see the original report, "Ack timeout 4 s → 1 s"). Watch for that before raising the value far.
+When the extra work takes away the API's headroom, falling behind doesn't just cost on-time acks. Requests whose client gave up at 35 ms stay in the API until they commit or reach the 1 s commit timeout, because Tomcat with virtual threads accepts every request. That's how the API with neither optimization dies under the default profile: the waiting requests fill the heap 5–8 s into the load (see [report/README.md](report/README.md)). Watch for that before raising the value far.
 
 ### Correctness checks
 

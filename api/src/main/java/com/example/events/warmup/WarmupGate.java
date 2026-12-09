@@ -1,6 +1,5 @@
 package com.example.events.warmup;
 
-import com.example.events.config.ApiProperties;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.UUID;
 import org.springframework.boot.actuate.health.Health;
@@ -8,8 +7,9 @@ import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.stereotype.Component;
 
 /**
- * Whether startup warm-up is still running. While it is, the health check reports OUT_OF_SERVICE (so the
- * container isn't healthy yet), and {@link WarmupFilter} admits only warm-up requests to {@code /events}.
+ * Whether startup ({@link ApiWarmup}) is still running. It starts closed on every boot. While it is, the
+ * health check reports OUT_OF_SERVICE (so the container isn't healthy yet), and {@link WarmupFilter} admits
+ * only warm-up requests to {@code /events}.
  */
 @Component
 public class WarmupGate implements HealthIndicator {
@@ -19,11 +19,7 @@ public class WarmupGate implements HealthIndicator {
     static final String ATTRIBUTE = WarmupGate.class.getName() + ".warmup";
 
     private final String token = UUID.randomUUID().toString();
-    private volatile boolean warming;
-
-    public WarmupGate(ApiProperties props) {
-        this.warming = props.warmup().enabled();
-    }
+    private volatile boolean warming = true;
 
     public boolean isWarming() {
         return warming;

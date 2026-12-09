@@ -761,6 +761,8 @@ def send_with_readback(input_path, url, phases, submissions, summary, expected):
     def profile_started(started):
         nonlocal origin
         origin = started
+        # Wall-clock start of the schedule, to line it up with the API's own logs.
+        summary["startedAtUnix"] = round(time.time() - (time.monotonic() - started), 3)
 
     def read_loop():
         while not stop.wait(0.25):
@@ -873,9 +875,14 @@ def test_suite(url, fixture=None, id_prefix="", seed=None):
                 summary["passed"] = on_time and summary["settlement"]["passed"] and all(
                     result["outcomes"].get("matched") == len(expected) for result in verified.values())
 
-    checks["validation"] = validation_report(url)
-    checks["concurrentIds"] = concurrent_id_report(url)
-    checks["concurrentAppends"] = concurrent_append_report(url)
+    # The checks after the load can fail outright, e.g. if the API died under it; record that per check
+    # instead of discarding the load results.
+    for name, run_check in (("validation", validation_report), ("concurrentIds", concurrent_id_report),
+                            ("concurrentAppends", concurrent_append_report)):
+        try:
+            checks[name] = run_check(url)
+        except (OSError, HTTPException, ValueError, KeyError) as error:
+            checks[name] = {"passed": False, "error": str(error)}
     return {"passed": all(check["passed"] for check in checks.values()), "seed": seed, "checks": checks}
 
 

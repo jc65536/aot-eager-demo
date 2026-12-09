@@ -28,10 +28,16 @@ public record ApiProperties(
     public record Lookup(@DefaultValue("200000000") long cacheMaxBytes) {}
 
     /**
-     * Startup warm-up: the API sends itself traffic until the JIT goes quiet, and reports healthy (and
-     * admits other traffic) only after that. See {@link com.example.events.warmup.JitWarmup}.
+     * Startup: the API reports healthy (and admits other traffic) only once the JIT goes quiet. With warm-up
+     * enabled it sends itself traffic until then; without, it only waits, so the compiles queued at startup
+     * (such as the AOT cache's eager compiles) finish before real traffic. See
+     * {@link com.example.events.warmup.JitWarmup}.
      *
+     * @param enabled send warm-up traffic
      * @param concurrency warm-up requests in flight at once
+     * @param eagerClasses first initialize every class this JVM loaded from the AOT cache, as logged in
+     *     {@code eagerClassesFile} (its {@code -Xlog:class+load} output, enabled by entrypoint.sh), so the
+     *     cache's eager compiles that wait on them can be queued
      */
     public record Warmup(
             @DefaultValue("true") boolean enabled,
@@ -39,5 +45,7 @@ public record ApiProperties(
             @DefaultValue("90s") Duration max,
             @DefaultValue("3") int minRounds,
             @DefaultValue("0.05") double quietFraction,
-            @DefaultValue("16") int concurrency) {}
+            @DefaultValue("16") int concurrency,
+            @DefaultValue("false") boolean eagerClasses,
+            @DefaultValue("/tmp/class-load.log") String eagerClassesFile) {}
 }

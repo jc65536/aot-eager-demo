@@ -15,3 +15,6 @@ profiles/
 .env
 # scripts/check.sh output
 evaluations/
+
+# Earlier reports, kept locally but not published
+archive/

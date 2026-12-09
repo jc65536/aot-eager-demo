@@ -1,0 +1,37 @@
+# Overlay: a JFR sidecar that records the API's JIT compilations, deoptimizations, class loading, GC
+# and safepoints (settings in jfr/jit.jfc), plus every JVM thread's CPU time, without changing how
+# the API starts. scripts/jit-study.sh runs it for each configuration; scripts/jfr_summary.py reads it.
+#
+# Why a sidecar: starting JFR with the JVM (-XX:StartFlightRecording) adds the jdk.jfr module at
+# launch, and the JVM then rejects the AOT cache (trained without it) and runs without it. Instead,
+# the sidecar joins the API's PID namespace and starts JFR in the running JVM with jcmd, so the API's
+# command line, and its AOT cache use, stay exactly as in a normal run.
+#
+#   export COMPOSE_FILE=$COMPOSE_FILE:compose.jfr.yaml      # after `source .stack.env`
+#   docker compose --profile postgres up -d jfr        # API already healthy (warmed up)
+#   docker compose --profile postgres logs -f jfr      # wait for "Recording"
+#   scripts/check.sh
+#   docker compose --profile postgres stop jfr         # writes profiles/jfr/<timestamp>/
+#
+# Output, per recording: codelist-start.txt and codelist-stop.txt (every compiled method with its
+# tier and state, from jcmd Compiler.codelist, just before JFR starts and just before it stops),
+# threads-start.txt and threads-stop.txt (jcmd Thread.print, to name thread IDs), cpu.txt (each
+# thread's CPU time every 100 ms), recording.jfr, and started/stopped (the wall-clock times).
+services:
+  jfr:
+    profiles: [jfr]
+    # The JDK of the API's runtime image: jcmd must match the JVM it attaches to.
+    image: eclipse-temurin:27-jdk
+    pid: "service:api"
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./jfr:/jfr:ro
+      - ./profiles/jfr:/out
+    entrypoint: ["bash", "/jfr/sidecar.sh"]
+    # Off the API's CPU: CPU 0 is the one scripts/cpu-layout.sh leaves to the OS. The 100 ms CPU
+    # sampler is light, but must never run on the API's single CPU.
+    cpuset: "${JFR_CPUSET:-0}"
+    cpu_shares: 2
+    stop_grace_period: 1m

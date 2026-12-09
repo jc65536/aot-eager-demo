@@ -1,535 +1,336 @@
-# Eager compilation on a constrained service: design and performance report
+# Why the AOT cache and the warm-up matter: a JIT study
 
-This report covers the Java API in this repository: how it's structured, how performance was measured, and each design change from the first implementation to the version that meets the load target. Every number comes from a measured run on the development machine (8-core / 16-thread laptop CPU, Docker, PostgreSQL 17, Java 25).
+This report measures what each startup optimization changes in the API's JIT compilation and CPU use, and why removing one costs on-time acks. It compares six arms on the default load profile: two 4 s bursts at 4,000 req/s, with a 5 s cooldown between them. The API has 1 CPU and a 35 ms ack deadline.
 
-> **About the measurements.** They were taken on an earlier version of this stack. That version also ran four CPU-bound background containers, each limited to 1 CPU, on their own cores. Those containers aren't part of this repository. The API, the database and the load test are the same. Where the background load matters, mainly for CPU pinning, the tables say so.
+| Arm | AOT cache | `SkipTier2IfPossible` + eager class init | Warm-up traffic |
+| --- | :---: | :---: | :---: |
+| 0. No optimizations | | | |
+| 1. AOT cache | ✓ | | |
+| 2. AOT cache + SkipTier2 | ✓ | ✓ | |
+| 3. Warm-up only | | | ✓ |
+| 4. AOT cache + warm-up (the normal setup) | ✓ | | ✓ |
+| 5. AOT cache + SkipTier2 + warm-up | ✓ | ✓ | ✓ |
 
-## Result
+## Summary
 
-| | First implementation | Final build |
-|---|---|---|
-| Load test | aborted: the API ran out of heap in the 2,000 req/s burst | **passes** |
-| Load test: `202` within 35 ms | — (crashed) | **99.92%** (17 of 21,006 bad, 1,050 allowed) |
-| Repeated runs | — | **5 of 5 pass**, 98.70–99.96% on time ([details](#repeated-checks)) |
-| Load test latency p50 / p95 / p99 | — | **5.7 / 13.0 / 20.1 ms** |
-| API CPU throttling during the burst | throttled in 39% of 100 ms periods (with background load) | **0 ms** |
-| API memory during the check | grew to the 1 GiB limit, then crashed | **flat at 405–429 MiB** |
-| First burst after a restart | 0.2% on time (cold JIT) | **98.2%** (AOT cache + warm-up) |
+| Arm | On time, 3 runs (SLA: > 95%) | C2 methods when the load starts | C2 compiles in burst 1 | C2 share of the CPU in burst 1's first second | Gate opens after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0. No optimizations | **0.01%, 0%, 0%**: out of heap every run | 406 | (lost) | 24% | 4 s |
+| 1. AOT cache | 98.52%, 100%, 98.69% | 594 | 493 | 63% | 5 s |
+| 2. AOT cache + SkipTier2 | 100%, 100%, 96.90% | 1,785 | 101 | 69% | 8 s |
+| 3. Warm-up only | **1.17%**, **94.68%**, **94.09%**: all fail | 1,868 | 101 | 39% | 24–41 s |
+| 4. AOT cache + warm-up | 99.31%, 100%, 100% | 2,226 | 16 | 11% | 29–36 s |
+| 5. AOT cache + SkipTier2 + warm-up | 100%, 100%, 98.14% | 2,243 | 9 | 13% | about 25 s |
 
-Eager compilation fixed the cold start: an AOT cache trained on realistic and overload traffic, plus a startup warm-up. The decisive change under load was giving the API its own physical core. The same build without CPU pinning gets **17.2%** on time.
+- **No optimizations (arm 0) doesn't survive the load.** All request code starts in the interpreter. The JIT compilers take about half the CPU, and requests fall behind from the first 100 ms. The API keeps every waiting request in memory, so the heap fills, garbage collection takes 64% and then 95% of the CPU, and the JVM dies with `OutOfMemoryError` 5–8 s into the load.
+- **Without the AOT cache (arm 3), warm-up isn't enough.** Warm-up leaves 1,868 methods compiled by C2, but the burst exercises paths warm-up never reached. In the first second, C1 makes about 200 compilations (arm 4: 15), and C2 compiles or recompiles about 60 methods. For 0.4 s almost nothing is on time. One run never recovered: it collapsed into deoptimizations and 1 s GC pauses and ended at 1.17%.
+- **Without warm-up (arm 1), the AOT cache keeps the API on time, but the C2 work moves into the burst.** The cache's eager compiles give the request paths C1 code from the start. But C2 compiles about 490 methods during burst 1 and takes about 60% of the CPU for 3 s. Requests need only about 20% of the CPU on this machine, so they keep up after the first 100–200 ms. On a slower machine, that headroom shrinks.
+- **SkipTier2 with eager class initialization (arm 2) moves most of that C2 work back before the gate.** It starts the load with three times as much C2 code as arm 1 (1,785 against 594 methods), and burst 1 needs a fifth of the C2 compiles (101 against 493). The cost is 3 s more before the gate opens (8 s against 5 s). Burst 1 still begins with about 1 s of C2 work, mostly on request paths that never ran before traffic. Requests stayed on time through it. Arm 2's one miss, in run 3, was in burst 2 and doesn't look JIT-related (see [Results](#2-on-time-acks)).
+- **The normal setup (arm 4) leaves almost nothing to compile.** Burst 1 triggers 16 C2 compiles, and the JIT uses about a tenth of the CPU in its first second.
+- **Adding SkipTier2 and eager class init to it (arm 5) mostly shortens startup.** The gate opens after about 25 s instead of 29–36 s, because warm-up settles sooner (24 rounds; arm 4 took 29–36). The load starts with the same C2 code (2,243 against 2,226 methods), and burst 1 needs 9 C2 compiles instead of 16. Burst 1 was on time throughout in all three runs. Run 3 missed some requests in burst 2, with the same signature as arm 2's run 3 miss, which isn't JIT-related.
 
----
+## Setup
 
-## 1. System design
+**Machine:**
+- MacBook Pro (Mac16,6, Apple M4 Max, 64 GB), running Docker Desktop with 16 CPUs and 8 GB for its VM.
+- The API is pinned to one CPU and PostgreSQL to another (`compose.pinned.yaml`).
+- The API runs Temurin 27.0.1.1 with Serial GC and a 616 MiB heap, inside its 1 CPU / 1 GiB limits.
+- The JVM uses one C1 and one C2 compiler thread, its default for 1 CPU.
 
-### Components
+**Load:** the checker's default profile (`harness.py`, `LOAD_PROFILE`):
 
-```mermaid
-flowchart LR
-    subgraph SIM["Checker (make check)"]
-        SENS["Sensors<br/>POST /events<br/>up to 2,000 req/s, gives up at 35 ms"]
-        DASH["Dashboard<br/>GET /events?eventId="]
-    end
+| Phase | Rate | Duration |
+| --- | ---: | ---: |
+| Burst 1 | 4,000 req/s | 4 s |
+| Cooldown | 100 req/s | 5 s |
+| Burst 2 | 4,000 req/s | 4 s |
+| Reduce | 100 req/s | 5 s |
+| Finish | 1 req/s | 3 s |
 
-    subgraph API["API container (1 CPU, 1 GiB, pinned to core 1)"]
-        T["Tomcat NIO<br/>virtual threads"]
-        S["EventsServlet<br/>validate + sort"]
-        B["IngestBatcher<br/>one writer thread,<br/>group commit"]
-        L["Lookup cache<br/>(Caffeine, seq watermark)"]
-        T --> S --> B
-        S --> L
-    end
+That's 33,003 requests in total. More than 95% must be acknowledged within 35 ms, which allows 1,650 bad requests.
 
-    subgraph DB["PostgreSQL (1 CPU, 2 GiB, pinned to core 2)"]
-        TBL[("appends<br/>one row per append")]
-    end
+**Arms:** each arm is a set of environment settings for the API container (`scripts/jit-study.sh`). The image and the AOT cache are the same in every arm.
+- **AOT cache:** `AOT_MODE=auto`, which starts the JVM with `-XX:AOTCache=… -XX:+AOTCompileEagerly`. `AOT_MODE=off` starts it without the cache.
+- **Warm-up:** `API_WARMUP_ENABLED`. With it, the API sends itself load-test-like traffic until the JIT goes quiet (two 1 s rounds with under 5% of the time spent compiling). Without it, the API waits for the same quiet condition but sends nothing. So in every arm, the compiles queued at startup finish before the gate opens and real traffic arrives.
+- **SkipTier2 + eager class init (arms 2 and 5):** `JAVA_EXTRA_OPTS="-XX:+UnlockDiagnosticVMOptions -XX:+SkipTier2IfPossible"` and `API_EAGER_CLASSES=true`. This follows the fulfillment-queries JIT A/B test (T1 arm), with two differences: the API keeps the JVM's default compiler thread count for 1 CPU, and the class list comes from this JVM's own class-loading log rather than a fixed allowlist.
 
-    SENS -->|POST /events| T
-    DASH -->|GET /events| T
-    B -->|"INSERT … ON CONFLICT DO NOTHING<br/>(one transaction per batch)"| TBL
-    L -->|"SELECT rows with seq > cached"| TBL
+**How eager class init works:**
+1. The JVM queues a trained method's eager compile only once every class that method depended on in training is initialized.
+2. The AOT cache loads and links its classes at startup but doesn't initialize them.
+3. With `API_EAGER_CLASSES=true`, `entrypoint.sh` adds `-Xlog:class+load` to the JVM's options, writing to a file inside the container.
+4. Before the gate opens, the API reads that log and initializes every class whose source is the AOT cache (`EagerClassInit`). It skips hidden classes such as lambdas, which can't be looked up by name. No artifact from training is used.
+5. On this build, it initializes 8,750 classes in about 0.5 s, with no failures.
+6. With `SkipTier2IfPossible`, a trained method whose dependencies are all initialized is compiled straight at C2 (tier 4) instead of C1 tier 2 first.
+
+**Runs:**
+- Arms 0–4: 3 rounds, with the arms interleaved: 0, 1, 2, 3, 4, then repeat.
+- Arm 5: 3 runs in a row, after the other arms had finished (see [Caveats](#caveats)).
+- Every run starts from a freshly started JVM and is measured with `scripts/check.sh`.
+- The database isn't reset between runs, so it grows by about 33,000 appends per run.
+
+**Instrumentation:** a JFR sidecar (`compose.jfr.yaml`, `jfr/`) attaches to the running API with `jcmd` after the gate opens. It doesn't use `-XX:StartFlightRecording`: adding JFR at launch changes the JVM's module set, and the JVM then rejects the AOT cache. The sidecar collects:
+- **JFR events:** compilations with their tier, deoptimizations, class loading, GC and safepoints.
+- **Thread CPU:** every JVM thread's CPU time, sampled every 100 ms from `/proc/<tid>/schedstat`. JFR's own per-thread CPU events leave out the compiler threads and the VM thread, which are the ones this study needs.
+- **Compiled-code snapshots:** `jcmd Compiler.codelist` when the recording starts, just before the load, and again after the check. Each lists every compiled method with its tier.
+
+`scripts/jfr_summary.py` cuts all of it into load windows. Its full output for this study is in [data/summary.md](data/summary.md), and each run's settings are in [data/runs.txt](data/runs.txt).
+
+The JIT tiers, for reference:
+
+| Tier | Compiler | Code |
+| ---: | --- | --- |
+| 0 | — | Interpreter |
+| 1 | C1 | No profiling; for trivial methods |
+| 2 | C1 | Light profiling |
+| 3 | C1 | Full profiling; the slowest compiled code, which collects the profile C2 needs |
+| 4 | C2 | Optimized |
+
+## Results
+
+### 1. Burst 1, per 100 ms
+
+One figure per arm, laid out by whether the API sends itself warm-up traffic (columns) and how it starts (rows). In each, the top panel is the API's CPU by thread group, the mean of the 3 runs, and the bottom panel is the share of requests acknowledged within 35 ms, one line per run. All figures share the same axes. The tables below give the same data in numbers.
+
+![Legend](figures/timeline-legend.png)
+
+| | No warm-up traffic | Warm-up traffic |
+| --- | --- | --- |
+| **No AOT cache** | ![API CPU by thread group and on-time acks around the start of burst 1, arm 0](figures/timeline-0-none.png) | ![API CPU by thread group and on-time acks around the start of burst 1, arm 3](figures/timeline-3-warmup.png) |
+| **AOT cache** | ![API CPU by thread group and on-time acks around the start of burst 1, arm 1](figures/timeline-1-aot.png) | ![API CPU by thread group and on-time acks around the start of burst 1, arm 4](figures/timeline-4-aot-warmup.png) |
+| **AOT cache + SkipTier2 + eager class init** | ![API CPU by thread group and on-time acks around the start of burst 1, arm 2](figures/timeline-2-aot-skiptier2.png) | ![API CPU by thread group and on-time acks around the start of burst 1, arm 5](figures/timeline-5-aot-skiptier2-warmup.png) |
+
+### 2. On-time acks
+
+| Run | Whole load | Burst 1, first 1 s | Burst 1, rest | Cooldown | Burst 2 | Rest |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0-none-1 | 0.01% | 0.1% | 0.0% | 0.0% | 0.0% | 0.0% |
+| 0-none-2 | 0.00% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| 0-none-3 | 0.00% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| 1-aot-1 | 98.52% | 87.8% | 100% | 100% | 100% | 100% |
+| 1-aot-2 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 1-aot-3 | 98.69% | 89.2% | 100% | 100% | 100% | 100% |
+| 2-aot-skiptier2-1 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 2-aot-skiptier2-2 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 2-aot-skiptier2-3 | 96.90% | 99.0% | 100% | 100% | 93.9% | 100% |
+| 3-warmup-1 | 1.17% | 3.0% | 2.1% | 0.0% | 0.0% | 0.0% |
+| 3-warmup-2 | 94.68% | 56.1% | 100% | 100% | 100% | 100% |
+| 3-warmup-3 | 94.09% | 51.3% | 100% | 100% | 100% | 100% |
+| 4-aot-warmup-1 | 99.31% | 99.4% | 98.3% | 100% | 100% | 100% |
+| 4-aot-warmup-2 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 4-aot-warmup-3 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 5-aot-skiptier2-warmup-1 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 5-aot-skiptier2-warmup-2 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 5-aot-skiptier2-warmup-3 | 98.14% | 100% | 100% | 100% | 96.2% | 100% |
+
+- **Arm 0** died of `OutOfMemoryError: Java heap space` in every run, 5–8 s into the load, at the end of burst 1 or early in the cooldown.
+- **Arm 2 run 3 and arm 5 run 3** both dipped in burst 2: 10.1–10.9 s from the load start in arm 2, and 10.7–11.7 s in arm 5, down to 66% on time per 100 ms. Neither came with any compile activity or a GC pause over 3 ms, and the API's CPU stayed at 60–75%, so neither was the JIT. Arm 2's coincided with a PostgreSQL checkpoint, but arm 5's didn't (the last checkpoint had finished about 30 s earlier), so the checkpoint doesn't explain both. The cause is unknown.
+
+### 3. Ack latency in burst 1
+
+Laid out as in section 1. In each figure, the top panel shows how long burst 1's acknowledged requests took, as a share of all 16,000 requests per bin, on log-spaced bins (4 per doubling), one line per run. The checker gives up on a request at 35 ms, so slower latencies aren't known. The bottom panel shows every burst-1 request by outcome.
+
+![Legend](figures/latency-legend.png)
+
+| | No warm-up traffic | Warm-up traffic |
+| --- | --- | --- |
+| **No AOT cache** | ![Ack latency histogram and outcomes of burst 1's requests, arm 0](figures/latency-0-none.png) | ![Ack latency histogram and outcomes of burst 1's requests, arm 3](figures/latency-3-warmup.png) |
+| **AOT cache** | ![Ack latency histogram and outcomes of burst 1's requests, arm 1](figures/latency-1-aot.png) | ![Ack latency histogram and outcomes of burst 1's requests, arm 4](figures/latency-4-aot-warmup.png) |
+| **AOT cache + SkipTier2 + eager class init** | ![Ack latency histogram and outcomes of burst 1's requests, arm 2](figures/latency-2-aot-skiptier2.png) | ![Ack latency histogram and outcomes of burst 1's requests, arm 5](figures/latency-5-aot-skiptier2-warmup.png) |
+
+Percentiles are over all burst-1 requests; "> 35" means the percentile falls among the missed requests.
+
+| Run | p50 | p90 | p99 | p99.9 | Missed: timed out / late / never sent / error |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 0-none-1 | > 35 | > 35 | > 35 | > 35 | 15,103 / 0 / 241 / 653 |
+| 0-none-2 | > 35 | > 35 | > 35 | > 35 | 15,154 / 1 / 133 / 712 |
+| 0-none-3 | > 35 | > 35 | > 35 | > 35 | 15,526 / 0 / 0 / 474 |
+| 1-aot-1 | 2.5 ms | 3.5 ms | > 35 | > 35 | 475 / 12 / 0 / 0 |
+| 1-aot-2 | 2.5 ms | 3.3 ms | 19.6 ms | 31.1 ms | none |
+| 1-aot-3 | 2.5 ms | 3.5 ms | > 35 | > 35 | 418 / 14 / 0 / 0 |
+| 2-aot-skiptier2-1 | 1.2 ms | 3.2 ms | 9.6 ms | 24.4 ms | none |
+| 2-aot-skiptier2-2 | 1.0 ms | 3.2 ms | 8.8 ms | 14.9 ms | none |
+| 2-aot-skiptier2-3 | 1.1 ms | 3.2 ms | 22.2 ms | > 35 | 26 / 15 / 0 / 0 |
+| 3-warmup-1 | > 35 | > 35 | > 35 | > 35 | 9,178 / 454 / 5,983 / 0 |
+| 3-warmup-2 | 1.0 ms | > 35 | > 35 | > 35 | 1,743 / 13 / 0 / 0 |
+| 3-warmup-3 | 1.0 ms | > 35 | > 35 | > 35 | 1,913 / 35 / 0 / 0 |
+| 4-aot-warmup-1 | 1.0 ms | 15.6 ms | > 35 | > 35 | 89 / 140 / 0 / 0 |
+| 4-aot-warmup-2 | 0.8 ms | 1.5 ms | 7.9 ms | 23.8 ms | none |
+| 4-aot-warmup-3 | 0.9 ms | 1.7 ms | 10.5 ms | 21.7 ms | none |
+| 5-aot-skiptier2-warmup-1 | 0.9 ms | 1.7 ms | 5.9 ms | 20.6 ms | none |
+| 5-aot-skiptier2-warmup-2 | 0.9 ms | 1.6 ms | 5.5 ms | 22.0 ms | none |
+| 5-aot-skiptier2-warmup-3 | 0.8 ms | 1.6 ms | 5.7 ms | 15.4 ms | none |
+
+- **Compiled request code acks in about 0.85 ms.** That's the single peak of arms 4 and 5, and the latency every arm settles at once its JIT work is done.
+- **While C2 is busy, a request takes about 2.6 ms instead.** That's the second peak of arms 1, 2 and 3. In arm 1, the median per 250 ms stays at 2.6–2.9 ms for the first 3 s of the burst, while C2 takes about 60% of the CPU. It drops to 0.9 ms as soon as C2 finishes. Arm 2's C2 work ends after about 1.2 s, so fewer of its requests are in that peak. On one CPU, requests share it with the compiler, so they take about three times as long, but still far under 35 ms.
+- **The misses come from backlogs, not slow requests.** Very few acks land between 5 and 35 ms in any arm. A request is either served in a few milliseconds or waits behind a queue until the client gives up. Arm 4 run 1 is the exception: its 1 s hiccup around 1 s into the burst spread acks over 5–35 ms, with 140 replies arriving just after the deadline.
+- **Arm 5 has the tightest tail:** p99 of 5.5–5.9 ms in every run, against 7.9–10.5 ms in arm 4's two clean runs.
+- **Arm 0 acked almost nothing on time;** arm 3 run 1 never sent 37% of its burst-1 requests, because every sender worker was stuck waiting on the API.
+
+### 4. Compiled code when the load starts
+
+Methods with code in use, from `Compiler.codelist` just before the load (mean of 3 runs):
+
+| Arm | Tier 1 | Tier 2 | Tier 3 | Tier 4 (C2) |
+| --- | ---: | ---: | ---: | ---: |
+| 0. No optimizations | 547 | 1,049 | 1,859 | 406 |
+| 1. AOT cache | 658 | 4,822 | 412 | 594 |
+| 2. AOT cache + SkipTier2 | 684 | 4,959 | 551 | 1,785 |
+| 3. Warm-up only | 1,128 | 1,726 | 2,972 | 1,868 |
+| 4. AOT cache + warm-up | 701 | 4,358 | 591 | 2,226 |
+| 5. AOT cache + SkipTier2 + warm-up | 704 | 4,749 | 657 | 2,243 |
+
+- **The AOT cache's eager compiles happen at startup, mostly at tier 2.** Every arm with the cache has about 4,400–5,000 tier-2 methods, while the arms without it have about 1,000–1,700. That's request code (Tomcat, Jackson, JDBC, the API's own code) compiled before any traffic, from the training run's profiles.
+- **Warm-up without the cache leaves a lot of tier-3 code** (2,972 methods). Those methods were called often enough during warm-up to be compiled with full profiling, but not often enough to reach C2.
+- **Eager class init unblocks about 1,200 C2 compiles at startup.** Arm 2 has 1,785 C2 methods against arm 1's 594, with no traffic in either. Its startup spent 5.5 s compiling, against 2.0 s for arm 1.
+
+### 5. JIT compilations during the load
+
+Successful compilations per window, mean per run, tiers 1 / 2 / 3 / 4. JFR's own methods are excluded. Arm 0 has no recording: JFR loses it when the JVM dies, although its CPU samples survive.
+
+| Arm | Burst 1, first 1 s | Burst 1, rest | Cooldown | Burst 2 | C2 compile time, burst 1 |
+| --- | --- | --- | --- | --- | ---: |
+| 1. AOT cache | 9 / 60 / 32 / 67 | 0 / 5 / 17 / 426 | 0 / 3 / 2 / 2 | 0 / 2 / 3 / 28 | 3.2 s |
+| 2. AOT cache + SkipTier2 | 3 / 25 / 34 / 35 | 0 / 0 / 11 / 66 | 0 / 0 / 2 / 2 | 0 / 0 / 1 / 18 | 1.6 s |
+| 3. Warm-up only | 36 / 78 / 86 / 62 | 2 / 0 / 4 / 39 | 2 / 1 / 18 / 5 | 1 / 1 / 4 / 7 | 2.0 s |
+| 4. AOT cache + warm-up | 1 / 3 / 11 / 7 | 0 / 0 / 4 / 9 | 1 / 0 / 4 / 2 | 2 / 0 / 7 / 3 | 0.2 s |
+| 5. AOT cache + SkipTier2 + warm-up | 0 / 0 / 12 / 7 | 0 / 0 / 2 / 2 | 0 / 1 / 0 / 0 | 0 / 0 / 4 / 2 | 0.17 s |
+
+Compile time is the wall time of all compilations in burst 1. On one CPU it overstates the compilers' CPU time; section 6 has the measured CPU.
+
+**What tier each method was at before C2 compiled it in burst 1.** The tier is taken from the snapshot just before the load, and methods are matched by class and name, ignoring signatures:
+
+| Arm | Interpreted | Tier 2 | Tier 3 | Tier 4 (recompiled) |
+| --- | ---: | ---: | ---: | ---: |
+| 1. AOT cache | 86 | 405 | 0 | 2 |
+| 2. AOT cache + SkipTier2 | 35 | 54 | 0 | 11 |
+| 3. Warm-up only | 17 | 7 | 52 | 26 |
+| 4. AOT cache + warm-up | 2 | 7 | 2 | 4 |
+| 5. AOT cache + SkipTier2 + warm-up | 2 | 4 | 0 | 3 |
+
+- **Arm 1:** C2's burst-1 work is mostly promoting the cache's tier-2 code to C2 once the burst makes it hot (405 methods).
+- **Arm 2:** SkipTier2 with eager class init did most of that before the gate. What's left in its first second is mostly request-path methods it started at tier 2, many of them despite C2 training (see [What warm-up compiles that SkipTier2 doesn't](#what-warm-up-compiles-that-skiptier2-doesnt)). The methods with the most C2 compile time there are `PgArrays.setTextArray`, `JdbcTemplate.execute`, `RequestContextFilter.doFilterInternal` and Tomcat's connection handling (`ConnectionHandler.process`, `NioEndpoint$Poller.run`).
+- **Arm 3:** C2 finishes what warm-up's profiling started (52 methods from tier 3) and recompiles 26 methods whose warm-up-trained C2 code didn't fit the burst. Its first-second C1 work (36 / 78 / 86 compiles at tiers 1, 2 and 3, against 1 / 3 / 11 in arm 4) is code warm-up left uncompiled or at a lower tier.
+
+### 6. CPU during the load
+
+The API's CPU by thread group, as a share of its 1 CPU, mean per run:
+- **Requests** are the carrier threads of the request virtual threads.
+- **GC and VM** is the VM thread, which runs Serial GC's collections.
+- **Other** is Tomcat's I/O threads, the database writer, JFR and the rest.
+
+| Arm | Window | Total | Requests | C2 | C1 | GC and VM | Other |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0. No optimizations | burst 1, first 1 s | 96% | 27% | 24% | 24% | 0% | 21% |
+| | burst 1, rest | 100% | 10% | 12% | 5% | 64% | 9% |
+| | cooldown, until the JVM died | 98% | 0% | 2% | 0% | 95% | 1% |
+| 1. AOT cache | burst 1, first 1 s | 98% | 23% | 63% | 3% | 0% | 10% |
+| | burst 1, rest | 84% | 17% | 56% | 0% | 0% | 11% |
+| | burst 2 | 43% | 20% | 4% | 0% | 0% | 19% |
+| 2. AOT cache + SkipTier2 | burst 1, first 1 s | 97% | 17% | 69% | 1% | 0% | 10% |
+| | burst 1, rest | 53% | 20% | 15% | 0% | 0% | 18% |
+| | burst 2 | 45% | 22% | 2% | 0% | 0% | 21% |
+| 3. Warm-up only | burst 1, first 1 s | 92% | 29% | 39% | 7% | 1% | 16% |
+| | burst 1, rest | 51% | 17% | 18% | 0% | 0% | 16% |
+| | burst 2 | 31% | 15% | 2% | 0% | 0% | 14% |
+| 4. AOT cache + warm-up | burst 1, first 1 s | 51% | 21% | 11% | 0% | 0% | 19% |
+| | burst 1, rest | 43% | 21% | 2% | 0% | 0% | 20% |
+| | burst 2 | 42% | 20% | 1% | 0% | 0% | 20% |
+| 5. AOT cache + SkipTier2 + warm-up | burst 1, first 1 s | 50% | 19% | 13% | 0% | 0% | 17% |
+| | burst 1, rest | 41% | 20% | 0% | 0% | 0% | 20% |
+| | burst 2 | 43% | 21% | 0% | 0% | 0% | 20% |
+
+**Arm 4 needs about 42% of the CPU to serve a burst once its code is compiled:** about 20% for request threads and 20% for Tomcat I/O and the database writer. That's the baseline every other arm has to fit around its JIT work.
+
+### 7. Garbage collection and deoptimization
+
+- **Arms 1, 2, 4 and 5:** collections during the bursts stayed at or under 5 ms, and there were at most 18 deoptimizations per arm over all bursts and runs.
+- **Arm 3 (warm-up only):** its collapsed run (run 1) had 1,041 ms and 1,215 ms GC pauses in the cooldown and burst 2. It also had 1,335 deoptimizations there, nearly all `unstable_if`: C2 code compiled from warm-up profiles kept hitting branches warm-up never took. The two runs that recovered had 16 and 22 deoptimizations, all in burst 1's first second, and almost none after.
+- **Arm 0:** no JFR data, because the recording dies with the JVM. Its CPU samples show the VM thread, which runs the collections, at 64% of the CPU for the rest of burst 1 and 95% after it, until the heap ran out.
+
+## Why each arm behaves as it does
+
+**Arm 0: interpreter, a backlog, then out of memory.**
+1. Nothing that serves requests is compiled when the burst starts.
+2. In the first second, the request threads, C1 and C2 each get about a quarter of the CPU. Interpreted request code needs far more than that, so requests fall behind at once.
+3. Nothing pushes back on clients: Tomcat with virtual threads accepts every request. So every request waiting for its turn holds memory, and the clients abandon them at 35 ms but keep sending.
+4. From about 1 s in, garbage collection takes over the CPU (64% for the rest of the burst), which leaves even less for requests.
+5. The heap runs out 5–8 s in.
+
+**Arm 1: the C2 work happens during the burst, but the requests keep up.**
+- The cache's eager compiles give the request paths tier-2 C1 code before any traffic. That code is fast enough, even with no profiling-heavy tier 3 in the way.
+- What's left is C2: about 490 compiles during burst 1, taking about 60% of the CPU for 3 s. The request threads get the rest, and on this machine they need only about 20% to keep up.
+- So the only misses are in the first 100–200 ms, while the first compiles and the initial connections pile up (36% and 87% on time in the first two 100 ms bins).
+- The margin is small. On a machine where a request needs twice the CPU, this arm would fail.
+
+**Arm 2: SkipTier2 and eager class init move most of the C2 work before the gate.**
+- Initializing the cached classes lets the JVM queue about 1,200 more trained methods for C2 at startup.
+- The cost is 3 s more before the gate opens: 0.5 s for the classes themselves and the rest compiling.
+- Burst 1 then needs 101 C2 compiles instead of 493, and C2 is down to 15% of the CPU after the first second.
+- **What's left** is why C2 still takes 69% of the first second. Most of it goes to request-path methods that arm 2 started at tier 2, many of which the cache had trained for C2. Later in the burst, lambdas and Spring proxies that can't be compiled before they run take a larger share. Warm-up compiles all of them before the gate; see [What warm-up compiles that SkipTier2 doesn't](#what-warm-up-compiles-that-skiptier2-doesnt).
+- It did no harm here: the requests were on time throughout burst 1 in all three runs.
+
+**Arm 3: the burst runs code warm-up didn't compile.** Warm-up sends the API 16 concurrent requests over loopback. The load test sends up to 256 at once, from new connections, at 4,000 req/s. So connection handling, high concurrency and larger database batches only become hot in the burst:
+- **At the start of the burst:** C1 makes about 200 compilations in the first second, against 15 in arm 4, and C2 works through 101 compiles in burst 1, 26 of them recompiles. The requests' code is meanwhile slower than in the arms with the cache, so 0.4 s of the burst is lost.
+- **In one run of three,** the backlog from those 0.4 s never cleared. Long GC pauses and a deoptimization storm kept the API behind for the rest of the load.
+
+The AOT cache avoids this because its training run included a burst and an over-capacity phase. Those paths therefore have profiles, and the cache's eager compiles cover them at startup.
+
+**Arm 4: warm-up finishes what the cache starts.** Warm-up traffic makes the C2 compiles happen before the gate, from profiles that already match the load. The burst finds 2,226 C2 methods and needs 16 more. Even so, the JIT takes 11% of the CPU in the burst's first second, which is the spike in its figure in section 1.
+
+**Arm 5: with warm-up, SkipTier2 and eager class init mostly save startup time.**
+- Eager class init takes about 0.5 s (8,750 classes) and lets the cache's trained methods compile at C2 at startup, so warm-up has less left to do. It settles after 24 rounds, about 24 s, against 29–36 s for arm 4, with 21–22 s of compile time against 27–30 s.
+- The load then starts in nearly the same state as arm 4: 2,243 C2 methods against 2,226. The one visible difference is more tier-2 code (4,749 against 4,358), from cached methods that warm-up traffic never made hot.
+- Burst 1 needs 9 C2 compiles instead of 16, but the first-second spike is the same size (13% of the CPU for C2, mostly `AppendValidator.parseAppend`, which took 383 ms). Those compiles are for code whose profile only the burst produces, which neither startup step can supply.
+- So on this machine, with warm-up already in place, the gain is a shorter startup, not better burst behavior.
+
+## What warm-up compiles that SkipTier2 doesn't
+
+Arm 5 starts the load with 411 methods compiled by C2 that arm 2 has in none of its runs: same cache, same flags, but with warm-up traffic. Of those, 174 are the warm-up's own HTTP client (`jdk.internal.net.http`), which warm-up compiles just by running it. The other 237 serve requests, and they're what arm 2 compiles during burst 1 instead. Of the C2 compile time arm 2 spends on its 15 most expensive methods in burst 1, they account for about 59% in the first second, all of it on methods arm 2 started at tier 2 (groups 1 and 2 below). In the rest of burst 1 they account for about 80%: 34% on tier-2 methods and 45% on methods arm 2 hadn't compiled at all (group 3).
+
+They fall into three groups, by what arm 2 had for them when the load started:
+
+| Group | Methods | Examples |
+| --- | ---: | --- |
+| Trained for C2, but left at tier 2 (2 of them at tier 3) | 116 | Tomcat: `Http11Processor.service`, `CoyoteAdapter.postParseRequest`, `StandardWrapperValve.invoke`, `AbstractProtocol$ConnectionHandler.process`, `NioEndpoint$Poller.run`. The API: `AppendValidator.parseAppend`, `EventService.accept`, `EventRepository.insertBatch`, `WarmupFilter.doFilterInternal`. Spring and Jackson: `RequestContextFilter.doFilterInternal`, `ObjectMapper.writeValueAsBytes`, `DefaultSerializerProvider.serializeValue` |
+| Never compiled by C2 in training | 83 | `EventService.lookup`, `JsonStreamContext.inObject`, `ThreadLocal$ThreadLocalMap.getEntry`, `Instant.<init>` |
+| Not compiled at all | 38 | Lambdas and Spring proxies: `EventRepository$$SpringCGLIB$$0.insertBatch` and the lambdas in `EventRepository` and `IngestBatcher`. A few untrained methods: `RequestFacade.<init>`, `QueryExecutorImpl.processResults` |
+
+**1. Trained for C2, but left at tier 2.** The cache records that the training run compiled each of these methods at C2, so SkipTier2 should have compiled them at C2 at startup. Missing class initialization doesn't explain it. In a freshly started arm 2 API, 200 methods were at tier 2 when the gate opened even though they had a C2 training record. Every class that record depended on was already fully initialized.
+
+The likely cause is in the JDK's compilation policy (`compilationPolicy.cpp`, `maybe_compile_early`):
+1. A trained method's eager compile is attempted only when a class initialization satisfies one of its compile records' last dependency.
+2. A method whose tier-2 record is ready before its C2 record is queued for a tier-2 compile.
+3. When the C2 record's last dependency is satisfied later, the policy would move the method to C2. But it skips the request if the method's tier-2 compile is still waiting in the queue, and nothing retries it.
+4. From then on, the method reaches C2 only once calls make it hot: real traffic in arm 2, warm-up traffic in arm 5.
+
+At startup the API has one C1 thread with thousands of queued compiles, and eager class init initializes 8,750 classes in about 0.5 s. So a dependency is often satisfied while the method's tier-2 compile is still queued. This is inferred from the source and the snapshot; the skipped requests weren't observed directly (`-XX:+PrintTieredEvents` would show them). If it's right, the fix belongs in the JDK: retry the C2 compile once the queued tier-2 compile finishes.
+
+**2. Never compiled by C2 in training.** The cache only has tier-2 or tier-3 compile records for these methods, or none. Warm-up made them hotter than the training run did, so C2 compiled them before the gate.
+
+**3. Not compiled at all.** Lambdas and Spring's proxy classes are generated at runtime. Eager class init can't look them up by name and skips them, and they only run when a request does. The few ordinary methods here have no training data and never ran before traffic.
+
+**How this was measured:**
+- **The methods:** compared the `Compiler.codelist` snapshots taken just before the load in arms 2 and 5. Methods are matched by full signature.
+- **The training records:** the cache's training data, printed with `-XX:+UnlockDiagnosticVMOptions -XX:+AOTPrintTrainingInfo`. It lists each method's compile records with their tier and class dependencies.
+- **The class states:** `jcmd VM.classes` on a freshly started arm 2 API, from a JDK container sharing its PID namespace, together with `Compiler.codelist`.
+- Some dependencies print only as unresolved symbols (`[SYM]`) and were left out. Methods that did reach C2 at startup have them too, so they don't explain the difference.
+
+## Caveats
+
+- **The JFR sidecar costs a little:** arm 4 lost 229 requests in one of three runs, around 1 s into burst 1, which runs without JFR rarely do. JFR is attached after the gate opens, so compilations during startup and warm-up aren't recorded. The `Compiler.codelist` snapshot covers the state they left.
+- **Compile counts are per JFR event,** so a method compiled twice counts twice. Matching a burst compile to the method's tier at the start uses class and method name only, so overloads are merged.
+- **Arms 2 and 5 combine SkipTier2 and eager class init,** as the T1 arm did. This study doesn't separate the two; an arm with each alone would.
+- **One machine, three runs per arm.** Arms 1 and 3 vary a lot from run to run.
+- **The database grows across runs** (about 33,000 appends per run, 18 runs), and it isn't reset between arms. Arms 0–4 are interleaved, so growth affects them evenly.
+- **Arm 5 was added after the other arms finished,** so it isn't interleaved with them: it ran after all 15 of their runs, against a database with up to about 500,000 more appends than when the study began. Compare it with arm 4 with that in mind.
+
+## Reproducing
+
+```sh
+scripts/start.sh                 # build, train the AOT cache, start the stack
+scripts/jit-study.sh 3           # 18 runs, about 55 minutes; results in profiles/jit-study/<timestamp>/
+STUDY=profiles/jit-study/<timestamp> scripts/jit-study.sh 3 5   # add 3 runs of arm 5 to that study
+python3 report/plots.py profiles/jit-study/<timestamp> report/figures/    # needs matplotlib
 ```
 
-| Component | Responsibility | Key design points |
-|---|---|---|
-| **API** (one instance) | `POST /events` (validate, store durably, `202`), `GET /events` (sorted accumulated result) | Plain servlet on Tomcat with virtual threads. A single writer thread batches appends into one `INSERT` per transaction, and `202` is sent only after `COMMIT`. Lookups keep a per-event cache and read only rows newer than the cache. Trained AOT cache plus startup warm-up. |
-| **PostgreSQL** (one instance) | Permanent storage of every append | One row per append, keyed by `(event_id, append_id)`. Retries are `ON CONFLICT DO NOTHING`, so they never write twice. |
-
-### Request flow
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Sensor (checker)
-    participant A as API servlet (virtual thread)
-    participant Q as IngestBatcher queue
-    participant WR as Writer thread
-    participant P as PostgreSQL
-
-    C->>A: POST /events (eventId, appendId, payload)
-    A->>A: read body (exact Content-Length), parse, validate, sort
-    A->>Q: enqueue append + future
-    WR->>Q: take every queued append (up to 500)
-    WR->>P: INSERT … SELECT FROM unnest(…) ON CONFLICT DO NOTHING, then COMMIT
-    WR-->>A: complete futures
-    A-->>C: 202 (median 5.7 ms)
-```
-
-The batch size adjusts itself: everything that arrives while one commit is in progress goes into the next. At 2,000 req/s, batches hold about 2 rows. After a stall they grow to a few hundred, and the writer catches up within a second.
-
-### CPU placement
-
-Each container keeps its limit (1 CPU for the API, 1 CPU for the database). Pinning only decides *where* that CPU time runs, so the containers don't share a physical core with each other or with other load.
-
-```mermaid
-flowchart LR
-    subgraph HOST["Host: 8 physical cores (core k = logical CPUs 2k, 2k+1)"]
-        C0["core 0<br/>OS + checker"]
-        C1["core 1<br/>API (CPU 2)"]
-        C2["core 2<br/>PostgreSQL (CPU 4)"]
-        C3["cores 3–7<br/>other load"]
-    end
-```
-
----
-
-## 2. Methodology
-
-### What we cared about
-
-| Metric | Why it matters | How it was measured |
-|---|---|---|
-| **% of `202` within 35 ms** during the load test | The target is strictly above 95%. Errors, late responses and skipped requests all count against the 5% allowance. | `make check`. For quick iterations, a burst-only probe that sends the checker's own traffic schedule with a configurable burst rate, using `harness.generate` and `send` unchanged. |
-| **Correctness checks** | No allowance: validation, retries, concurrent appends, exact lookup results. | `make check` |
-| **Latency percentiles** (p50 / p95 / p99) | Explain the on-time %. The tail is what fails it. | Checker report (`requestElapsedMs`) and the probe. |
-| **CPU per request** | Capacity: at ~0.7 ms per request, one CPU caps at ~1,400 req/s. | cgroup `cpu.stat` `usage_usec` ÷ requests. |
-| **CPU throttling** | A container that uses up its quota is frozen for the rest of the 100 ms period. Requests arriving then miss 35 ms. | cgroup `cpu.stat` (`nr_throttled`, `throttled_usec`) sampled every second from the host. Summarized by `scripts/profile_throttling.py`. |
-| **Where CPU goes** | Which component to optimize. | async-profiler CPU sampling (perf events), flamegraphs, attribution by component (`scripts/profile_summary.py`). Early runs used JFR. |
-| **Memory: footprint, allocation rate, GC** | The first versions crashed with `OutOfMemoryError`. | `docker stats` (resident memory), async-profiler allocation sampling, JFR heap summaries after GC. |
-| **Requests held in the API** | Abandoned requests pile up when the API falls behind. | API container sockets per state (`/proc/net/tcp`): `CLOSE_WAIT` = client gave up, API still holds the request. |
-| **JIT activity** | Cold-start latency. | `CompilationMXBean` compile time, `-XX:+PrintCompilation`, deoptimization logs. |
-
-### How runs were kept comparable
-
-- **Isolated stacks.** Experiments ran in separate Compose projects with their own database and ports (`-p prof`, `-p jitstudy`, …), never against the stack being measured.
-- **One load test at a time.** Before each run, a check that no other load generator was running. Overlapping runs made results swing from ~1% to ~99% on time, so those results were thrown away.
-- **Warm vs cold reported separately.** The first burst after a restart and later bursts behave very differently.
-- **Profiler overhead accounted for.** At 1 ms CPU and 512 KB allocation sampling, async-profiler doubled the API's CPU (14.3 vs 7.0 CPU-s for the same burst) and overloaded it. Profiles now use 10 ms / 4 MB sampling. They're still only used for *where* CPU and memory go, never for latency.
-
-### Caveats
-
-- Everything ran on one laptop, so noise is real. Most comparisons rest on a few runs, not statistics.
-- The checker shares the machine with the stack under test.
-- Some measurements ran with the background load stopped, to isolate the API. The table for each iteration says which.
-
----
-
-## 3. Design iterations
-
-```mermaid
-flowchart TB
-    I0["0. Baseline:<br/>Spring MVC + Jackson"] --> I4["4. Fixed initial heap"]
-    I4 --> I5["5. Ack timeout 4 s → 1 s"]
-    I5 --> I6["6. Plain servlet instead of Spring MVC"]
-    I6 --> I7["7. CPU pinning"]
-    I7 --> I8["8. Exact-size body read"]
-    I8 --> PASS(["make check: 98.70–99.96% on time in 5 runs"])
-
-    subgraph AOT["Eager compilation track"]
-        direction TB
-        I1["1. AOT cache training"] --> I2["2. Over-capacity phase<br/>in AOT training"]
-        I2 --> I3["3. Startup JIT warm-up"]
-    end
-    I0 --> I1
-    I3 --> PASS
-```
-
-### Highlights
-
-| What | Change | Measured effect |
-|---|---|---|
-| **Cold start: AOT cache + startup warm-up** ([1](#1-aot-cache-training-java-25-jep-483514515)–[3](#3-startup-jit-warm-up)) | Trained AOT cache, plus self-generated traffic until the JIT goes quiet | First burst after start: **0.2% → 98.2%** on time. Without the AOT cache, the warmed-up API still collapsed |
-| **CPU pinning was the decisive change under load** ([7](#7-cpu-pinning)) | The API on its own physical core; limits unchanged | Same build: **17.2% → 99.92%** on time, API throttling **7.8 s → 0 ms** |
-| **Why unpinned fails** ([7](#7-cpu-pinning)) | Measured with `perf` and per-thread scheduler stats | Spread over all cores, the API runs at a lower clock (**1.93 vs 2.60 GHz**, +43% CPU per request). Background load makes its threads wait for CPUs (**14×**), so they catch up in parallel and overrun the 1-CPU quota |
-| **Fixed initial heap** ([4](#4-fixed-initial-heap)) | Initial heap = max heap | Cold first burst **1.2% → 44.7%**, warm **85% → 98.8%** |
-| **Leaner request path** ([6](#6-plain-servlet-instead-of-spring-mvc), [8](#8-exact-size-request-body-read)) | Plain servlet instead of Spring MVC; exact-size body read | **−14%** CPU per request; body-read garbage **19 KB → 0.8 KB** per POST |
-| **Falling behind is what crashes** ([5](#5-ack-timeout-4-s--1-s)) | Ack timeout 4 s → 1 s; no admission limit, since `503`s count against the budget | Up to **6,730** abandoned requests held → `OutOfMemoryError`. Fixed by keeping up, not by shedding |
-
-Lessons from measuring:
-- **Average CPU hides throttling.** The API averaged well under 1 CPU while being frozen for seconds. Only the per-period cgroup counters showed it.
-- **Profilers distort a 1-CPU service.** At 1 ms sampling, async-profiler doubled the API's CPU and overloaded it. Profiles were used only to see *where* CPU goes, never for latency.
-- **Scope the flamegraph correctly.** Jackson looked like 60% of `append`, but it was ~3% of the API's CPU.
-- **Run-to-run noise is large.** One configuration ranged from 1% to 99% on time across runs, so results here rest on repeated runs where it mattered.
-
-### 0. Baseline
-
-**Design.**
-- One Spring Boot container, with Spring MVC controllers and Jackson.
-- A single writer thread with group commit, giving the `202` after a durable commit.
-
-**Problems found:**
-1. **The API ran out of heap in the burst.** Heap went from ~20 MB to the 595 MB limit within about 10 s, then `OutOfMemoryError`.
-2. **The cause was the API's CPU, not the database.**
-   - The API sat at ~100% CPU while Postgres used 25–45%.
-   - Once the API fell behind, requests the client had already abandoned (at 35 ms) kept waiting up to the 4 s ack timeout.
-   - Thousands of them, each with a virtual thread and Tomcat buffers, filled the heap.
-3. **The first burst after a restart was far worse than later ones.** A cold API got 10% on time even at 500 req/s, against 73% for a later burst at 1,000 req/s.
-
-| Run | Result |
-|---|---|
-| `make check` | aborted: the API ran out of heap in the 2,000 req/s burst |
-| Probe, warm 2,000 req/s burst | 69.7% on time, p50 8.9 ms, API at ~98% CPU |
-| Probe, 1,000 req/s, warm | 73% on time |
-
-### 1. AOT cache training (Java 25 JEP 483/514/515)
-
-**Problem.** The JIT compiler was compiling the request path during the first burst, on the same single CPU that had to serve it.
-
-**Change.**
-- The training script (now `scripts/train.sh`) builds the image and records a training run (10,000+ POSTs and GETs).
-- It then creates a JVM AOT cache, which the image loads at startup (`-XX:AOTCache`, `-XX:+AOTCompileEagerly`).
-- The cache only matches the exact jars it was trained on, so it gets retrained after every build.
-
-**Result.** It helped less than expected. The AOT cache stores loaded classes and method *profiles*, not compiled code, so the C2 compiler still compiles each hot method on first use. On a cold API that's still the first burst. Doubling the training to 20,000 calls changed nothing measurable, so that change was reverted.
-
-### 2. Over-capacity phase in AOT training
-
-*Added last, after the body-read fix; placed here because it extends AOT training.*
-
-**Problem.**
-- The JIT investigation found that compilation during a burst only happens when the API is overloaded.
-- Neither training nor startup warm-up (iteration 3) ran those paths. Tomcat's processor cache holds 200, and training never had more than 80 requests in flight.
-
-**Change.** After the main training burst, a 4 s phase runs:
-- **300 patient connections**, more than the 200-processor cache.
-- **100 impatient ones**, which give up after 35 ms and reconnect, capped at 2,000 abandoned requests.
-- It's bounded so it doesn't run the API out of memory: at the peak, 509 connections and 1,200 abandoned requests, ~530 MiB.
-
-**Result.** C1 compilations in a later overload burst fell from 191 to 80. C2 compile time was unchanged (~1.2–1.3 s). The on-time rate at 2,500 req/s was 72.4% against 61.6%, but that's one run each and within noise. This one is inconclusive.
-
-Its lasting value showed up later: the same build collapsed without an AOT cache but survived with one (see [why the AOT cache is still needed with warm-up](#why-the-aot-cache-is-still-needed-with-warm-up)).
-
-### 3. Startup JIT warm-up
-
-**Problem.** The AOT cache doesn't contain compiled code (iteration 1), so the JIT still compiled during the first real burst.
-
-**Change.** The API warms itself up before reporting healthy:
-- **It sends itself load-test-like traffic over loopback.** That's mixed payload sizes, hot events, retries, lookups, and `400`/`404` cases.
-- **It stops when the JIT goes quiet:** two consecutive 1 s rounds each spend under 5% of the round compiling, capped at 90 s.
-- **Warm-up data is isolated.**
-  - Requests carry a per-boot token accepted only from loopback.
-  - Their rows go to a separate unlogged table.
-  - External requests get `503` until warm-up ends.
-
-| 1,000 req/s, first burst after start, background load running | Before | After warm-up |
-|---|---|---|
-| On time | 0.2% | **98.2%** |
-| p50 latency | 35.6 ms | **2.6 ms** |
-
-**Findings:**
-- **The API doesn't settle,** even at 90 s and ~25,000 calls. It compiles ~8,300 distinct methods (12,343 compilations), a long tail of C2 work on one CPU.
-- **More warm-up repetitions don't fix overload-time compilation.** The code paths that only run when the API is overloaded run zero times during warm-up: >200 open connections, abrupt disconnects, commit-wait timeouts. A healthy burst after warm-up compiles only 51–283 ms.
-
-#### Why the AOT cache is still needed with warm-up
-
-Warm-up covers the JIT for the traffic it sends, and the AOT cache doesn't contain compiled code. So it would be reasonable to expect warm-up alone to be enough. Measured, it isn't. The same build, warmed up the same way, survives the burst only with the AOT cache:
-
-| Run (pinned stack, background load running, startup warm-up on) | AOT cache | Result in the 2,000 req/s bursts |
-|---|---|---|
-| Processor-cache evaluation baseline | no | **collapsed on the first burst and ran out of heap**, although warm-up had reported the JIT settled |
-| Same build | yes | **survived all three bursts** (2,000, 2,000 and 3,000 req/s) |
-| Linger experiment baseline, first run (separate session) | no | **collapsed and ran out of heap** at 2,000 req/s |
-
-Likely reason (inference; not measured directly):
-- **The cache carries training's profiles,** including those from its over-capacity phase. That phase runs the overload paths (iteration 2) that startup warm-up never reaches: more than 200 requests in flight, Tomcat creating extra processors, clients disconnecting.
-- **Without it, those paths start cold at the worst moment.** As soon as a burst pushes the API past its capacity, it has to load, link, profile and compile them at once, on its one CPU.
-- **That extra CPU feeds the collapse described in iteration 5.** It slows the API further, abandoned requests pile up, and the heap fills.
-- **With the cache, those classes are already loaded and the methods come with recorded profiles.** That's consistent with C1 compilations in an overload burst falling from 191 to 80 after the over-capacity phase was added to training (iteration 2).
-
-Each "no AOT" result is a single run, and these probe bursts vary a lot between runs. Still, both no-AOT runs collapsed the same way, while the trained build survived. So AOT training stays, and the two are complementary: training supplies classes and profiles (including for overload paths), and warm-up turns them into compiled code before the API reports healthy.
-
-### 4. Fixed initial heap
-
-**Problem.**
-- In a 1 GiB container the JVM starts with ~16 MB of heap (1/64 of memory).
-- The first burst ran back-to-back garbage collections while the heap grew.
-
-**Change.** `-XX:InitialRAMPercentage=60` (= the max) in the image.
-
-| 1,000 req/s burst, no background load | Before | After |
-|---|---|---|
-| First burst after start | 1.2% on time | **44.7%** |
-| Warm burst | 85% | **98.8%** (p50 2.6 ms, p95 5.6 ms) |
-| Warm burst at 1,500 req/s | — | **99.0%** |
-
-```mermaid
-xychart-beta
-    title "Cold first burst at 1,000 req/s: % of 202 within 35 ms"
-    x-axis ["Default heap", "Fixed heap", "Fixed heap + warm-up (background load on)"]
-    y-axis "% on time" 0 --> 100
-    bar [1.2, 44.7, 98.2]
-```
-
-With background load running, though, the cold burst was still at 0.6%: the competing CPU load slowed the API down (see iteration 7).
-
-### 5. Ack timeout 4 s → 1 s
-
-**Problem.**
-- Under overload, requests in flight ≈ arrival rate × time each request waits for its commit.
-- At 2,000 req/s with a 4 s wait, that's up to 8,000 requests held in memory.
-
-**Change.** Commit wait (`ackTimeout`) reduced to 1 s; a request that times out gets `503`.
-
-**Result.**
-- The API survived a full 2,000 req/s burst for the first time, but ran out of heap on the second one.
-- **Remaining cause:** Tomcat with virtual threads has no limit on accepted requests. Unlike a thread pool, it applies no backpressure.
-- **Measured** (later, on the warm-up build, before pinning): during the burst, the API held up to **6,730 requests** whose clients had already given up (`CLOSE_WAIT` sockets), against ~50 actually connected clients.
-
-| Time into the 2,000 req/s burst | Connected | Abandoned but still held |
-|---|---|---|
-| 1 s | 48 | 108 |
-| 5 s | 49 | 3,291 |
-| peak | 0 | **6,730** → `OutOfMemoryError` |
-
-An admission limit (`503` beyond a cap) would have stopped the crash. It was rejected because every `503` counts against the same 5% budget. Instead, the fix had to be making the API fast enough not to fall behind.
-
-### 6. Plain servlet instead of Spring MVC
-
-**Problem.**
-- With Spring MVC, 15% of API CPU was dispatch, argument resolution and message conversion.
-- Micrometer's per-request metrics added ~4%.
-
-**Change.** `/events` served by a plain `HttpServlet`.
-- **Removed:** `EventController` and the MVC exception handler.
-- **Turned off:** Micrometer HTTP metrics, request-handled events and the form-content filter.
-- **Kept:** Spring Boot for wiring, health and warm-up.
-
-| Warm 2,000 req/s, no background load | Spring MVC | Servlet |
-|---|---|---|
-| CPU per request | 487 µs | **~420 µs (−14%)** |
-| Throttled periods | 7% | **3–4%** |
-| On time (3 bursts) | 98.6 / 99.5 / 99.0% | **99.2 / 99.9 / 99.8%** |
-| p99 | 27.5–35.6 ms | **22.5–32.5 ms** |
-| Warm-up | hit the 90 s cap | **settled in 53 s** |
-
-**Jackson was not the bottleneck.** In a flamegraph rooted at `EventController.append`, Jackson looks like ~60%. That's 60% of the controller method, which itself is only ~5% of the API's CPU. In total Jackson cost ~20 µs per request (2–3%), so a faster JSON library (e.g. Fory) could save at most ~3%.
-
-![Callee view rooted at EventController.append](flamegraph-append-callees.png)
-
-### 7. CPU pinning
-
-This was the decisive change under load.
-
-**Problem.** With four CPU-bound containers running on the same host, the API was throttled for seconds at a time during the burst and the load test collapsed, even though its *average* CPU use stayed well below 1 CPU. The same build passed when the background load was stopped.
-
-| Unpinned, 2,000 req/s (Spring MVC build) | No background load | 4 CPU-bound containers |
-|---|---|---|
-| API CPU for the burst | 11.3 CPU-s | 12.9 CPU-s |
-| API throttled periods | 16% | **39%** |
-| On time | 82–93% | **5%** |
-
-**Change.**
-- The API and PostgreSQL each run on their own physical core (`cpuset`) with the highest CPU weight (`cpu_shares: 262144`).
-- The limits are unchanged: 1 CPU for the API, and `compose.db.yaml`'s limits for PostgreSQL.
-- `scripts/cpu-layout.sh` picks the cores per host; see [TESTING.md](TESTING.md#2-cpu-pinning).
-
-| `make check`, final build, background load running | Unpinned | Pinned |
-|---|---|---|
-| On time | 17.2% | **99.92%** |
-| p50 / p95 / p99 | 43.9 / 148.9 / 257.0 ms | **5.7 / 13.0 / 20.1 ms** |
-| API throttled during the burst | **7.8 s** (21% of periods) | **0 ms** |
-| PostgreSQL throttled | 4.2 s | 0 ms |
-
-#### What goes wrong without pinning
-
-We measured the mechanism in a separate experiment on the final build:
-- **Same build throughout:** same images, AOT cache and warm-up; only CPU placement and the background load changed between runs.
-- **Load:** the checker's own sender, with the burst at 2,000 or 2,400 req/s.
-- **What was recorded:** a host-side sampler read, every 10 ms, how long each API thread ran, how long it waited for a CPU and which CPU it ran on (`/proc/<pid>/task/*/schedstat`), plus the container's throttling counters. `perf stat` counted the API container's hardware events.
-- **Runs:** one per configuration at 2,000 req/s, and four per configuration at 2,400 req/s.
-
-```mermaid
-flowchart LR
-    A["API threads spread<br/>over all cores"] --> B["no core stays busy:<br/>clock stays low"]
-    B --> C["same work costs<br/>~40% more CPU time"]
-    W["background load + Postgres<br/>keep cores busy"] --> D["API threads wait<br/>for a CPU"]
-    D --> E["work bunches up,<br/>then runs on several<br/>cores at once"]
-    C --> F["1-CPU quota used up<br/>early in a 100 ms period"]
-    E --> F
-    F --> G["container frozen for<br/>the rest of the period"]
-    G --> H["requests miss 35 ms:<br/>reconnects, extra JIT,<br/>more work"]
-    H --> F
-```
-
-**1. The quota counts CPU time across all cores, per 100 ms period.** `cpus: 1.0` lets the API's threads use 100 ms of CPU time in each 100 ms period, on any number of cores at once. If several threads run in parallel, the 100 ms can be gone within a few tens of milliseconds. The whole container is then frozen until the period ends, and a request arriving during a freeze misses 35 ms. The API's threads are separate by design, and all of them are busy in a burst: request handling (~60% of API CPU), the Tomcat I/O threads (~20%), the batch writer (~15%), plus the JIT and GC.
-
-**2. Spread across cores, the API's work costs more CPU time, mostly because the cores run at a lower clock.** Unpinned, the API's threads switched to a different CPU in 37–58% of 10 ms samples and ran on all 16 logical CPUs. This host's `schedutil` governor sets each core's clock from how busy *that core* has recently been. Spread thin, no core looks busy, so the API keeps running on slowly clocked cores. The quota counts time, not work.
-
-| `perf stat`, per request, 2,000 req/s, no background load | Pinned | Unpinned |
-|---|---|---|
-| CPU time | **348 µs** | **498 µs** (+43%) |
-| CPU cycles | 905 k | 959 k (+6%) |
-| Average clock while running | **2.60 GHz** | **1.93 GHz** |
-| Instructions per cycle | 0.39 | 0.42 |
-| Cache misses | 27.7 k | 31.3 k (+13%) |
-| Context switches | 8.5 | 7.0 |
-| CPU migrations | 0 | 1.08 |
-
-- **About 85% of the extra time is the lower clock:** 959 k cycles at 2.60 GHz would take ~369 µs. The extra cycles (extra instructions, cache misses) account for the rest.
-- **It isn't context switches:** pinned has *more* of them, because the threads take turns on one core.
-- **It removes the headroom.** At 2,000 req/s, pinned work needs about 0.70 CPU and unpinned work about 1.0 CPU: the whole quota. Any moment where threads overlap then pushes the API over it.
-
-**3. Background load turns that into a collapse by making the API's threads wait for a CPU.** You might expect busy neighbors to *help*, since they keep cores busy and raise the clock, and they do: 2.21 vs 2.00 GHz. But they also take the CPUs the API's threads want.
-
-| Unpinned, 2,000 req/s, per request | No background load | 4 CPU-bound containers |
-|---|---|---|
-| Time API threads wait for a CPU, outside throttled periods | **16 µs** | **228 µs** (14×) |
-| Throttled | 1.2 s (33 periods) | **8.3 s** (77 periods) |
-| On time | 86.5% | **26.3%** |
-
-| Unpinned, 2,400 req/s, 4 runs each | No background load | 4 CPU-bound containers |
-|---|---|---|
-| On time | 91.5–99.4% (avg 97%) | **21.9–55.6% (avg 38%)** |
-| Throttled | 0.18–0.60 s | **3.5–6.7 s** |
-| 10 ms ticks with more than one API thread running | 2–5% | **11–14%** |
-| API CPU for the burst | 9.0–9.2 CPU-s | 9.9–10.3 CPU-s (+9%) |
-
-- **Without background load,** a waking API thread finds an idle CPU almost immediately.
-- **With background load** keeping 4 cores at 100% and PostgreSQL busy, it waits 14× as long. Work bunches up, and when the delayed threads get CPUs, several catch up *at the same time* on different cores. That's the 3× increase in parallel ticks.
-- **Parallel catch-up uses up the quota early, and the container freezes.** Requests then miss 35 ms, so the sender drops their connections and reconnects, and the overload paths trigger JIT compilation. The collapsed run executed 31% more instructions per request, which means more throttling, more misses, and a spiral.
-- **The background load adds only ~9% to the API's own CPU.** Its damage is the waiting and bunching, not extra CPU.
-- **Even without background load there's some risk:** overlaps occasionally still throttle the API (0.2–1.2 s), and one run of four fell below 95%.
-
-#### Why pinning solves it
-
-- **No overlap is possible.** On one CPU, the API's threads take turns, so they can use at most 100 ms of CPU time per 100 ms period, exactly the quota. Throttling is impossible: 0 ms in every pinned run. Pinned threads do wait for the CPU (311 µs per request, about as long as they run), but they only wait in line. That never turns into a parallel burst that overruns the quota.
-- **Full clock.** The one core stays busy, so the governor keeps it at full boost: 2.55–2.60 GHz, 295–348 µs per request.
-- **No competition from other load.** It runs on other physical cores, so it can't take the API's CPU or share its core.
-
-Pinning only the API (CPU 2), with the background load and PostgreSQL left unpinned, did as well in a 2,000 req/s run: 99.1% on time, 0 ms throttled, 298 µs per request.
-
-**Can the application do this itself?** Only by confining the JVM to one CPU, e.g. `taskset` in the entrypoint choosing a CPU at startup. That is still pinning, just chosen by the application. The other options don't remove the parallel overlap:
-- **Capping virtual threads:** they already run on a single carrier thread. The overlap comes from the platform threads running alongside it.
-- **Fewer platform threads** (the batch writer on the carrier, fewer JIT threads): reduces the overlap but can't prevent it.
-- **A 10 ms quota period** (`cpu_period`): limits each freeze to 10 ms, but doesn't prevent freezes or the lower clock.
-
-Caveats: the 2,000 req/s results are one run per configuration, and runs vary. The 2,400 req/s results are four runs each. The clock effect depends on the host's CPU frequency governor (`schedutil` here).
-
-### 8. Exact-size request body read
-
-**Problem.** After the servlet change, **31% of all API allocations** came from `request.getInputStream().readAllBytes()`.
-- **Mechanism:** `InputStream.readNBytes` (JDK 25, `java/io/InputStream.java` line 407) always allocates a `DEFAULT_BUFFER_SIZE` = 16 KiB scratch array, then copies into an exact-size array (line 422).
-- **Tomcat doesn't avoid it:** its `CoyoteInputStream` doesn't override these methods.
-- **Result:** ~19 KB of garbage per POST for 1–3 KB bodies.
-
-**Change.**
-- **With `Content-Length`:** allocate exactly that size and read it fully; a short body gets `400`.
-- **Chunked bodies:** read into a growing 4 KB buffer.
-- **Memory guard:** bodies over 1 MiB get `400`.
-
-| API allocation | Spring MVC (2 CPU) | Servlet, `readAllBytes` | Servlet, exact read |
-|---|---|---|---|
-| Body-read garbage per POST | — | 19.0 KB | **0.8 KB** |
-| Allocation rate during the profiled burst | 25 MB/s | 42 MB/s | **23 MB/s** |
-| GC share of API CPU | 0.4% | 3.8% | **0.8%** |
-
----
-
-## 4. Final performance characteristics
-
-These numbers come from the pinned stack running `make check` without a profiler. They're run 1 of the [repeated checks](#repeated-checks).
-
-### Repeated checks
-
-The final build, checked five times on the pinned stack (8-core laptop, background load running):
-- **Runs 1–2** were the first passing runs.
-- **Runs 3–5** were three back-to-back `scripts/check.sh` runs on the same running stack, without restarting or resetting the database between them.
-
-| Run | On-time `202` | Bad (late + skipped) | p50 | p95 | p99 | p99.9 | Max | API throttled | Peak API memory | OOM |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 99.92% | 17 (15 + 2) | 5.7 ms | 13.0 ms | 20.1 ms | 33.2 ms | 58.7 ms | 0 ms | 429 MiB | no |
-| 2 | 99.90% | 21 (21 + 0) | 4.8 ms | 12.2 ms | 18.3 ms | 35.0 ms | 53.8 ms | 0 ms | 411 MiB | no |
-| 3 | 99.96% | 9 (9 + 0) | 6.5 ms | 15.9 ms | 22.0 ms | 31.7 ms | 40.7 ms | 0 ms | 450 MiB | no |
-| 4 | 98.70% | 274 (274 + 0) | 6.8 ms | 19.3 ms | 36.3 ms | 46.2 ms | 58.7 ms | 0 ms | 466 MiB | no |
-| 5 | 99.40% | 126 (124 + 2) | 7.0 ms | 16.5 ms | 29.7 ms | 48.4 ms | 64.2 ms | 0 ms | 474 MiB | no |
-
-- **Every run passed.** The worst load test used 274 of the 1,050 allowed bad requests (26% of the budget).
-- **The API was never throttled in any run.** The variation sits in the tail: p99 ranged from 18.3 to 36.3 ms. Run 4 had the most late requests and also the most throttling of the background containers, so host-level noise is the likely cause. We didn't establish it.
-- **The API's peak memory rose slightly from run to run** (450 → 466 → 474 MiB) without restarts. That's still far below the 1 GiB limit.
-
-### CPU
-
-| Container | Avg CPU during the burst | Peak | Throttled during the burst |
-|---|---|---|---|
-| API | 0.37 CPUs | 63% | 0 ms |
-| PostgreSQL | 0.39 CPUs | 66% | 0 ms |
-
-Where the API's CPU goes, from the profiled run. These are shares of API CPU. The profiler pushes the API toward overload, so latency in that run isn't representative:
-
-| Component | Share of API CPU |
-|---|---|
-| Tomcat + network I/O (mostly system calls: writes, reads, epoll, close) | 49.6% |
-| Virtual-thread scheduling, timers, clock reads | 28.8% |
-| JIT compiler | 8.5% |
-| Our code | 5.2% |
-| Jackson | 4.0% |
-| JDBC / Postgres driver | 1.3% |
-| Servlet and filters | 0.9% |
-| GC | 0.8% |
-| Other | 0.7% |
-
-### Memory
-
-| Container | Start | Peak | End |
-|---|---|---|---|
-| API | 405 MiB | 429 MiB | 425 MiB |
-| PostgreSQL | 192 MiB | 204 MiB | 197 MiB |
-
-The API's footprint stays flat at ~430 MiB, well below its 614 MB heap limit, because requests no longer pile up. The heap is reserved at full size from startup, but only the part in use counts toward the footprint. Its remaining allocations are mostly Tomcat:
-- **socket buffers for new connections:** 23.5%
-- **request and processor buffers:** ~13%
-- **Jackson + validation:** ~6%
-
-### Flamegraphs
-
-These are interactive async-profiler HTML files; open them in a browser.
-
-| Run | API CPU | API allocations |
-|---|---|---|
-| Spring MVC, 2 CPUs, unpinned | [cpu](flamegraphs/1-spring-mvc-2cpu-api-cpu.html) | [alloc](flamegraphs/1-spring-mvc-2cpu-api-alloc.html) |
-| Servlet, pinned, before the body-read fix | [cpu](flamegraphs/2-servlet-pinned-api-cpu.html) | [alloc](flamegraphs/2-servlet-pinned-api-alloc.html) |
-| Final | [cpu](flamegraphs/3-final-api-cpu.html) | [alloc](flamegraphs/3-final-api-alloc.html) |
-
----
-
-## 5. Ideas evaluated and rejected
-
-| Idea | Why rejected (evidence) |
-|---|---|
-| **Admission limit / rate limiting** | Every `503` counts against the same 5% budget as a late `202`. The real fix is keeping up, not shedding. |
-| **Deadline-based pruning in the queue** | By the time a request is queued, ~95% of its CPU is already spent. Dropping saves ~40 µs of database time. Hiccups don't back up in the queue, since batches grow to absorb them. Pruned requests fail anyway, and a fixed deadline risks the zero-tolerance correctness checks, whose clients wait 5 s. |
-| **Faster JSON library** (Fory JSON) | Jackson costs ~20 µs per request (2–3% of API CPU). The strict validation the checker tests (duplicate keys, trailing tokens, `2.0`/`-0.0`, overflow) would need re-verifying. |
-| **Own HTTP server instead of Tomcat** | Tomcat's own Java code is 7.6% of API CPU. 27.9% is socket system calls any server makes. The ~10–15% possible saving isn't worth the protocol-correctness risk. Netty is the fallback if needed. |
-| **More AOT training repetitions** | 20,000 vs 10,000 calls made no measurable difference. The gap is untrained code paths, not call counts. Reverted. |
-| **`synchronous_commit=off`** | Would cut each commit from ~1 ms to ~0.15 ms, but a crash could lose appends that already got `202`, which breaks durable acceptance. |
-| **Linger before committing a batch** | Measured on a separate branch: inconclusive, not merged. |
-
-## 6. Open issues and next steps
-
-1. **CPU pinning is host-specific.** `scripts/cpu-layout.sh` needs 3 physical cores visible to Docker and falls back to unpinned otherwise. On a busy host without pinning, the API may share a core and miss the target.
-2. **API warm-up doesn't settle** within 90 s on the current build. The check still passes, but the cause, a long C2 compile tail, should be understood.
-3. **Remaining per-request CPU:**
-   - the timed commit wait (an untimed wait plus one sweeper thread would remove most of the ~7% timer queue and some clock reads)
-   - Tomcat processor/buffer reuse
-4. **Re-measure on this stack.** The numbers above were taken with background load running; a set of runs on the API-and-database-only stack would give its own baseline.
-
----
-
-## Appendix: data and reproduction
-
-| What | Where |
-|---|---|
-| Build, run and profile instructions | [`README.md`](../README.md) |
-| CPU and allocation flamegraphs | [`flamegraphs/`](flamegraphs/) |
-| How to run and test the stack | [`TESTING.md`](TESTING.md) |
-| Measurement and analysis scripts | [`scripts/`](../scripts/) (`check.sh`, `profile.sh`, `profile_summary.py`, `profile_throttling.py`) |
+`scripts/jit-study.sh` writes `summary.md` (from `scripts/jfr_summary.py`) next to the runs. Each run's directory holds the JFR recording, the CPU samples, the code snapshots and the checker's full report.

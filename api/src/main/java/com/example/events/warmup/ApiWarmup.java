@@ -4,7 +4,9 @@ import com.example.events.config.ApiProperties;
 import com.example.events.repository.EventRepository;
 import com.example.events.service.EventService;
 import com.example.events.service.IngestBatcher;
+import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,9 +16,13 @@ import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 /**
- * Startup warm-up for the API: once the server is listening, sends itself {@link WarmupTraffic} until the
- * JIT goes quiet ({@link JitWarmup}), then cleans up, collects the warm-up's garbage and opens the
- * {@link WarmupGate}.
+ * Startup for the API, once the server is listening and while the {@link WarmupGate} is closed:
+ * <ol>
+ *   <li>optionally initializes the classes the AOT training run initialized ({@link EagerClassInit});
+ *   <li>waits until the JIT goes quiet ({@link JitWarmup}): with warm-up enabled, while sending itself
+ *       {@link WarmupTraffic}; without, just waiting, so compiles queued at startup finish first;
+ *   <li>cleans up, collects the startup's garbage and opens the gate.
+ * </ol>
  */
 @Component
 class ApiWarmup {
@@ -41,7 +47,6 @@ class ApiWarmup {
 
     @EventListener(ApplicationReadyEvent.class)
     void start() {
-        if (!gate.isWarming()) return;
         int port = Integer.parseInt(environment.getRequiredProperty("local.server.port"));
         Thread.ofPlatform().name("warmup").start(() -> run(URI.create("http://127.0.0.1:" + port + "/events")));
     }
@@ -49,12 +54,28 @@ class ApiWarmup {
     private void run(URI events) {
         JitWarmup.Result result = null;
         try {
-            repository.clearWarmupTable();
-            var traffic = new WarmupTraffic(events, gate.token(), config.concurrency());
+            if (config.eagerClasses()) {
+                try {
+                    log.info("Eager class initialization: {}",
+                            EagerClassInit.run(Path.of(config.eagerClassesFile()), ApiWarmup.class.getClassLoader()));
+                } catch (IOException e) {
+                    log.warn("Eager class initialization skipped: can't read {} (written by AOT training)",
+                            config.eagerClassesFile(), e);
+                }
+            }
             var settings = new JitWarmup.Settings(config.round(), config.max(), config.minRounds(), config.quietFraction());
-            result = JitWarmup.run(settings, traffic::run);
+            if (config.enabled()) {
+                repository.clearWarmupTable();
+                var traffic = new WarmupTraffic(events, gate.token(), config.concurrency());
+                result = JitWarmup.run(settings, traffic::run);
+            } else {
+                result = JitWarmup.run(settings, length -> {
+                    Thread.sleep(length);
+                    return 0;
+                });
+            }
         } catch (Exception e) {
-            log.warn("Warm-up failed; serving without it", e);
+            log.warn("Startup work failed; serving without it", e);
         } finally {
             finish(result);
         }
@@ -68,11 +89,13 @@ class ApiWarmup {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        service.clearCache();
-        try {
-            repository.clearWarmupTable();
-        } catch (RuntimeException e) {
-            log.warn("Couldn't clear the warm-up table; it is cleared again at the next startup", e);
+        if (config.enabled()) {
+            service.clearCache();
+            try {
+                repository.clearWarmupTable();
+            } catch (RuntimeException e) {
+                log.warn("Couldn't clear the warm-up table; it is cleared again at the next startup", e);
+            }
         }
         // The warm-up leaves tens of thousands of requests' garbage in the heap, including the lookup
         // cache it just dropped. Collect it now, while real traffic still gets 503, so the first burst
@@ -81,7 +104,7 @@ class ApiWarmup {
         System.gc();
         long gcMillis = (System.nanoTime() - gcStart) / 1_000_000;
         gate.open();
-        log.info("Warm-up done, serving traffic: {}; post-warm-up GC took {} ms",
-                result == null ? "no warm-up" : result, gcMillis);
+        log.info("Warm-up done, serving traffic: {}{}; post-warm-up GC took {} ms",
+                config.enabled() ? "" : "no warm-up traffic; ", result == null ? "failed" : result, gcMillis);
     }
 }

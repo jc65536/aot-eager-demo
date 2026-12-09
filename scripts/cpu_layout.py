@@ -48,7 +48,7 @@ def main():
         if args.mode == "on":
             say(f"error: CPU pinning requested but impossible: {reason}")
             return 1
-        unpinned(reason + "; expect a lower on-time rate, see report/TESTING.md")
+        unpinned(reason + "; expect a lower on-time rate, see README.md, \"CPU placement and priority\"")
         return 0
 
     first_thread = lambda core: core[0]
