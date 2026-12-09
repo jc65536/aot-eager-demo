@@ -17,6 +17,24 @@ scripts/start.sh    # choose CPU layout, build, train the AOT cache, start, wait
 scripts/check.sh    # make doctor + make check, with CPU/throttling/memory sampling saved to evaluations/
 ```
 
+**Profiling.** `scripts/check.sh` only samples each container's CPU and memory once a second. To see inside the API, use one of these:
+
+- **JIT compilations and CPU per thread, during a real check.** A JFR sidecar attaches to the running API, so the API starts exactly as usual, with its AOT cache. Run it once the stack is up and healthy:
+
+  ```sh
+  set -a; . ./.stack.env; set +a
+  export COMPOSE_FILE=$COMPOSE_FILE:compose.jfr.yaml
+  docker compose --profile postgres up -d jfr
+  docker compose --profile postgres logs jfr           # prints "Recording to profiles/jfr/<timestamp>"
+  scripts/check.sh profiles/jfr/<timestamp>/check      # the load test, saved next to the recording
+  docker compose --profile postgres stop jfr           # stops JFR and saves the recording
+  python3 scripts/jfr_summary.py profiles/jfr/<timestamp>
+  ```
+
+  The summary cuts the run into load windows: on-time acks, burst-1 ack latency, compilations per JIT tier, CPU per thread group (requests, C2, C1, GC, Tomcat I/O, database writer), GC pauses and deoptimizations. `recording.jfr` opens in JDK Mission Control for anything else. [compose.jfr.yaml](compose.jfr.yaml) explains why JFR can't simply be started with the JVM.
+- **Compare startup configurations.** `scripts/jit-study.sh` does the above for each combination of AOT cache, warm-up and `SkipTier2IfPossible` with eager class init, several runs each. That's how [report/README.md](report/README.md) was made.
+- **Where request CPU and allocations go.** `scripts/profile.sh` records the API with async-profiler under load, in a separate stack, and writes CPU and allocation flamegraphs. See [Profiling](#profiling).
+
 ## The service
 
 The API accepts sensor samples and serves each event's accumulated, sorted samples.
@@ -170,6 +188,10 @@ Warm-up done, serving traffic: JIT settled after 32 rounds, 38109 calls, 32283 m
 Warm-up settings are under `api.warmup.*`: `enabled`, `round`, `max`, `min-rounds`, `quiet-fraction`, `concurrency` and `eager-classes`.
 
 ## Profiling
+
+This section covers flamegraphs with async-profiler. For JIT compilations and CPU per thread during a real check, use the JFR sidecar described at the [top](#eager-compilation-on-a-constrained-service).
+
+`scripts/profile.sh` sends its own load: a gentle lead-in, then a single 10 s burst at 2,000 req/s by default, not the checker's two bursts at 4,000 req/s. Its flamegraphs show where steady request handling spends CPU and memory, not how the API starts.
 
 ```sh
 scripts/profile.sh           # 2,000 req/s burst; BURST=1500 for another rate, KEEP=1 to leave the stack up
